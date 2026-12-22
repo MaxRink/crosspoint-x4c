@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from gen_i18n import (
     BOARD_CONFIG_HEADER,
+    FEATURE_DEFAULTS_HEADER,
     MAYBE,
     NO,
     YES,
@@ -98,6 +99,19 @@ class FirmwareSourcesTest(unittest.TestCase):
             _, used = find_used_string_keys([str(ROOT / "src"), str(ROOT / "lib")], macros)
             self.assertEqual("STR_HOME_BUTTON_TAP" in used, expected, flags)
             self.assertIn("STR_READER_MENU", used, flags)
+
+    def test_travel_strings_follow_the_feature_flag(self):
+        extra = (str(ROOT / FEATURE_DEFAULTS_HEADER),)
+        for flags, expected in (
+            ("-DFREEINK_DEVICE_X4=1 -DFREEINK_DEVICE_X3=1", False),
+            ("-DCROSSPOINT_TRAVEL_VIEW=0", False),
+            ("-DCROSSPOINT_TRAVEL_VIEW=1", True),
+        ):
+            macros = load_config_macros(str(ROOT / BOARD_CONFIG_HEADER), flags, extra)
+            self.assertEqual(macros["CROSSPOINT_TRAVEL_VIEW"], YES if expected else NO, flags)
+            _, used = find_used_string_keys([str(ROOT / "src"), str(ROOT / "lib")], macros)
+            self.assertEqual("STR_TRAVEL" in used, expected, flags)
+            self.assertEqual("STR_TRAVEL_UNAVAILABLE" in used, expected, flags)
 
 
 if __name__ == "__main__":

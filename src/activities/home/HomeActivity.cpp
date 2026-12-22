@@ -36,6 +36,9 @@ int HomeActivity::getMenuItemCount() const {
   if (slotItem() != HomeMenuItem::NONE) {
     count++;
   }
+#if CROSSPOINT_TRAVEL_VIEW
+  if (!coverGridUi) count++;
+#endif
   return count;
 }
 
@@ -299,7 +302,11 @@ void HomeActivity::onEnter() {
   }
 
   const auto base = static_cast<int>(recentBooks.size());
-  selectorIndex = initialMenuItem == HomeMenuItem::NONE ? 0 : base + menuItemToIndex(initialMenuItem, slotItem());
+  HomeMenuItem startMenuItem = initialMenuItem;
+#if CROSSPOINT_TRAVEL_VIEW
+  if (coverGridUi && startMenuItem == HomeMenuItem::TRAVEL) startMenuItem = HomeMenuItem::NONE;
+#endif
+  selectorIndex = startMenuItem == HomeMenuItem::NONE ? 0 : base + menuItemToIndex(startMenuItem, slotItem());
 
   // Trigger first update
   requestUpdate();
@@ -380,6 +387,11 @@ void HomeActivity::loop() {
       case HomeMenuItem::SETTINGS_MENU:
         onSettingsOpen();
         break;
+#if CROSSPOINT_TRAVEL_VIEW
+      case HomeMenuItem::TRAVEL:
+        onTravelOpen();
+        break;
+#endif
       default:
         break;
     }
@@ -598,6 +610,11 @@ void HomeActivity::render(RenderLock&&) {
     menuIcons.insert(menuIcons.begin(), Book);
   }
 
+#if CROSSPOINT_TRAVEL_VIEW
+  menuItems.push_back(tr(STR_TRAVEL));
+  menuIcons.push_back(Bookmark);
+#endif
+
   GUI.drawButtonMenu(
       renderer,
       Rect{content.x, metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset, content.width,
@@ -635,3 +652,7 @@ void HomeActivity::onFileTransferOpen() { activityManager.goToFileTransfer(); }
 void HomeActivity::onOpdsBrowserOpen() { activityManager.goToBrowser(); }
 
 void HomeActivity::onPluginsOpen() { activityManager.goToPlugins(); }
+
+#if CROSSPOINT_TRAVEL_VIEW
+void HomeActivity::onTravelOpen() { activityManager.goToTravel(); }
+#endif

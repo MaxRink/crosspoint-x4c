@@ -33,6 +33,9 @@
 #include "reader/RemoteTurnGate.h"
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsListActivity.h"
+#if CROSSPOINT_TRAVEL_VIEW
+#include "travel/TravelActivity.h"
+#endif
 #include "util/BmpViewerActivity.h"
 #include "util/FrontlightPanelActivity.h"
 #include "util/FullScreenMessageActivity.h"
@@ -355,6 +358,17 @@ void ActivityManager::goToPlugins() {
   replaceActivity(std::make_unique<PluginCatalogActivity>(renderer, mappedInput, /*rootMode=*/true));
 }
 
+#if CROSSPOINT_TRAVEL_VIEW
+void ActivityManager::goToTravel() {
+  auto activity = makeUniqueNoThrow<TravelActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: Travel activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
+}
+#endif
+
 void ActivityManager::goToReader(std::string path, const bool allowFastInitialRefresh) {
   if (path.empty()) {
     goToFileBrowser("/");
@@ -404,6 +418,10 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
       initialMenuItem = HomeMenuItem::FILE_TRANSFER;
     } else if (activityName == "Settings" || activityName == "SettingsList") {
       initialMenuItem = HomeMenuItem::SETTINGS_MENU;
+#if CROSSPOINT_TRAVEL_VIEW
+    } else if (activityName == "Travel") {
+      initialMenuItem = HomeMenuItem::TRAVEL;
+#endif
     }
   }
   // EEGO A4: after a gray reader page, a fast refresh leaves the page ghosting

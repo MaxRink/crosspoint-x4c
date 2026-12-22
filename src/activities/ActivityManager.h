@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "FeatureFlags.h"
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
 #include "settings/SettingsSection.h"
@@ -19,7 +20,18 @@
 class Activity;    // forward declaration
 class RenderLock;  // forward declaration
 
-enum class HomeMenuItem { NONE, FILE_BROWSER, LIBRARY, PLUGINS, OPDS_BROWSER, FILE_TRANSFER, SETTINGS_MENU };
+enum class HomeMenuItem {
+  NONE,
+  FILE_BROWSER,
+  LIBRARY,
+  PLUGINS,
+  OPDS_BROWSER,
+  FILE_TRANSFER,
+  SETTINGS_MENU,
+#if CROSSPOINT_TRAVEL_VIEW
+  TRAVEL
+#endif
+};
 
 /**
  * ActivityManager
@@ -97,6 +109,9 @@ class ActivityManager {
   void goToLibrary();
   void goToBrowser();
   void goToPlugins();
+#if CROSSPOINT_TRAVEL_VIEW
+  void goToTravel();
+#endif
   void goToReader(std::string path, bool allowFastInitialRefresh = false);
   void goToSleep(bool fromTimeout = false);
   void goToBoot();
