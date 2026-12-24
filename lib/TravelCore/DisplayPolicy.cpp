@@ -49,7 +49,20 @@ bool textAllowedForReader(const std::string_view text) {
   return true;
 }
 
-bool itemEligibleForReader(const Item& item) {
+bool itemRequiresTrustedTime(const Item& item) {
+  // Explicit synthetic public test fixture exemption.
+  if (item.kind == ItemKind::Synthetic && item.sensitivity == Sensitivity::Public) return false;
+  if (item.hasStart || item.hasEnd || item.hasRefreshBy) return true;
+  switch (item.kind) {
+    case ItemKind::Itinerary:
+    case ItemKind::BookLink:
+      return false;
+    default:
+      return true;
+  }
+}
+
+bool itemEligibleForReader(const Item& item, const ReaderTimePolicy& time) {
   if (item.status != ItemStatus::Available) return false;
   switch (item.kind) {
     case ItemKind::AppOnly:
@@ -60,12 +73,21 @@ bool itemEligibleForReader(const Item& item) {
     case ItemKind::PersonalId:
       return false;
     default:
-      return true;
+      break;
   }
+  if (itemRequiresTrustedTime(item)) {
+    if (!time.trusted) return false;
+    if (item.hasStart && time.now < item.start) return false;
+    if (item.hasEnd && time.now > item.end) return false;
+    if (item.hasRefreshBy && time.now > item.refreshBy) return false;
+  }
+  return true;
 }
 
-bool symbolEligibleForReader(const Item& item) {
-  if (!itemEligibleForReader(item) || !item.reviewed || item.authority != Authority::ConditionalStatic) return false;
+bool symbolEligibleForReader(const Item& item, const ReaderTimePolicy& time) {
+  if (!itemEligibleForReader(item, time) || !item.reviewed || item.authority != Authority::ConditionalStatic) {
+    return false;
+  }
   switch (item.kind) {
     case ItemKind::Voucher:
     case ItemKind::Boarding:

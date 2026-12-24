@@ -50,8 +50,8 @@ bool XtcReaderActivity::handleFormatInput() {
   }
 
 #if CROSSPOINT_TRAVEL_VIEW
-  constexpr unsigned long TRAVEL_CONFIRM_HOLD_MS = 650;
-  if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, TRAVEL_CONFIRM_HOLD_MS)) {
+  if (ReaderUtils::travelConfirmShortcutAllowed() &&
+      mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, ReaderUtils::TRAVEL_CONFIRM_HOLD_MS)) {
     activityManager.goToTravelFromReader();
     return true;
   }

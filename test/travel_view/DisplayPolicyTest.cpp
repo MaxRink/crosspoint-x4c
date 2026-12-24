@@ -132,9 +132,67 @@ TEST(DisplayPolicy, OmitsUnsupportedItems) {
   EXPECT_FALSE(travelcore::symbolEligibleForReader(item));
   item.authority = Authority::ConditionalStatic;
   item.kind = ItemKind::Voucher;
-  EXPECT_TRUE(travelcore::symbolEligibleForReader(item));
+  const travelcore::ReaderTimePolicy trusted{true, 1766000000};
+  EXPECT_TRUE(travelcore::symbolEligibleForReader(item, trusted));
   item.kind = ItemKind::Itinerary;
-  EXPECT_FALSE(travelcore::symbolEligibleForReader(item));
+  EXPECT_FALSE(travelcore::symbolEligibleForReader(item, trusted));
+}
+
+TEST(DisplayPolicy, TimePolicyFailsClosedWithoutTrustedClockExceptSyntheticFixture) {
+  Item synthetic = eligibleItem();
+  synthetic.sensitivity = travelcore::Sensitivity::Public;
+  EXPECT_FALSE(travelcore::itemRequiresTrustedTime(synthetic));
+  EXPECT_TRUE(travelcore::itemEligibleForReader(synthetic, {}));
+  EXPECT_TRUE(travelcore::symbolEligibleForReader(synthetic, {}));
+
+  // A synthetic item that is not the explicit public fixture is not exempt.
+  Item syntheticPersonal = eligibleItem();
+  syntheticPersonal.sensitivity = travelcore::Sensitivity::Personal;
+  EXPECT_TRUE(travelcore::itemRequiresTrustedTime(syntheticPersonal));
+  EXPECT_FALSE(travelcore::itemEligibleForReader(syntheticPersonal, {}));
+
+  // Validity-sensitive symbols are hidden while the clock is unknown.
+  Item voucher = eligibleItem();
+  voucher.kind = ItemKind::Voucher;
+  voucher.sensitivity = travelcore::Sensitivity::Personal;
+  EXPECT_TRUE(travelcore::itemRequiresTrustedTime(voucher));
+  EXPECT_FALSE(travelcore::itemEligibleForReader(voucher, {}));
+  EXPECT_FALSE(travelcore::symbolEligibleForReader(voucher, {}));
+
+  const travelcore::ReaderTimePolicy trusted{true, 2000};
+  EXPECT_TRUE(travelcore::itemEligibleForReader(voucher, trusted));
+  EXPECT_TRUE(travelcore::symbolEligibleForReader(voucher, trusted));
+
+  voucher.hasStart = true;
+  voucher.start = 2100;
+  EXPECT_FALSE(travelcore::itemEligibleForReader(voucher, trusted));
+  voucher.start = 1900;
+  voucher.hasEnd = true;
+  voucher.end = 1950;
+  EXPECT_FALSE(travelcore::itemEligibleForReader(voucher, trusted));
+  voucher.end = 2000;
+  EXPECT_TRUE(travelcore::itemEligibleForReader(voucher, trusted));
+  voucher.hasRefreshBy = true;
+  voucher.refreshBy = 1999;
+  EXPECT_FALSE(travelcore::itemEligibleForReader(voucher, trusted));
+  voucher.refreshBy = 2000;
+  EXPECT_TRUE(travelcore::itemEligibleForReader(voucher, trusted));
+
+  // Self-contained local itinerary details without times are not time-gated;
+  // adding an explicit validity time makes them require trusted time.
+  Item itinerary = eligibleItem();
+  itinerary.kind = ItemKind::Itinerary;
+  itinerary.authority = Authority::Details;
+  itinerary.reviewed = false;
+  itinerary.sensitivity = travelcore::Sensitivity::Personal;
+  EXPECT_FALSE(travelcore::itemRequiresTrustedTime(itinerary));
+  EXPECT_TRUE(travelcore::itemEligibleForReader(itinerary, {}));
+  EXPECT_FALSE(travelcore::symbolEligibleForReader(itinerary, trusted));
+  itinerary.hasEnd = true;
+  itinerary.end = 2000;
+  EXPECT_TRUE(travelcore::itemRequiresTrustedTime(itinerary));
+  EXPECT_FALSE(travelcore::itemEligibleForReader(itinerary, {}));
+  EXPECT_TRUE(travelcore::itemEligibleForReader(itinerary, trusted));
 }
 
 TEST(DisplayPolicy, IntegerScaleForFrame) {

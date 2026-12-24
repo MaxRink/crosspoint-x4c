@@ -21,6 +21,13 @@ constexpr unsigned long GO_BACK_OR_HOME_MS = GO_HOME_MS;
 constexpr unsigned long SKIP_HOLD_MS = 700;
 constexpr unsigned long BOOKMARK_HOLD_MS = 400;
 constexpr unsigned long BOOKMARK_MESSAGE_DURATION_MS = 2500;
+// Travel overlay hold, active only when the reader long-press action is
+// disabled. Touch boards hide the long-press setting, so they keep stock input.
+constexpr unsigned long TRAVEL_CONFIRM_HOLD_MS = 650;
+
+inline bool travelConfirmShortcutAllowed() {
+  return !BoardConfig::hasTouch() && SETTINGS.longPressMenuFunction == CrossPointSettings::LP_MENU_DISABLED;
+}
 
 inline bool gestureAllowsSwipe(const uint8_t gesture) {
   return gesture == CrossPointSettings::TAP_AND_SWIPE || gesture == CrossPointSettings::SWIPE_ONLY;

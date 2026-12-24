@@ -971,10 +971,8 @@ void EpubReaderActivity::loop() {
 #if CROSSPOINT_TRAVEL_VIEW
   // 650 ms Confirm hold opens Travel over the live reader (same activity stays
   // on the stack so Back restores its exact page/chapter/font/rotation state).
-  constexpr unsigned long TRAVEL_CONFIRM_HOLD_MS = 650;
-  if (!endOfBookMenuOpen && !automaticPageTurnActive &&
-      SETTINGS.longPressMenuFunction == CrossPointSettings::LP_MENU_DISABLED &&
-      mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, TRAVEL_CONFIRM_HOLD_MS)) {
+  if (!endOfBookMenuOpen && !automaticPageTurnActive && ReaderUtils::travelConfirmShortcutAllowed() &&
+      mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, ReaderUtils::TRAVEL_CONFIRM_HOLD_MS)) {
     automaticPageTurnActive = false;
     activityManager.goToTravelFromReader();
     return;
