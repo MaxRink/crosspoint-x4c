@@ -61,5 +61,31 @@ is enabled only in Travel builds when the reader's Confirm long-press action is
 disabled. Travel forces a neutral sleep frame and blocks the serial and
 firmware screenshot paths while a private view is foreground.
 
+## Reproduce host and simulator checks
+
+The simulator project is the pinned `crosspoint-simulator` checkout (0.1.0 /
+`841f1db`) as a sibling of this repository; `freeink-sdk` stays at the
+CrossPoint submodule pin (`564922d`). Copy the example local PlatformIO file
+and build the stock and Travel-enabled simulator profiles:
+
+```sh
+cp test/travel_view/platformio.simulator.ini.example platformio.local.ini
+pio run -e simulator_x4_classic -e simulator_x4_classic_travel \
+  -e simulator_x4_classic_uc8179_travel -e simulator_x4_classic_uc8279_travel \
+  -e simulator_x4_pro_travel
+python3 test/travel_view/check_simulator_travel.py \
+  --program .pio/build/simulator_x4_classic_travel/program \
+  --program .pio/build/simulator_x4_classic_uc8179_travel/program \
+  --program .pio/build/simulator_x4_classic_uc8279_travel/program \
+  --cover-grid-program .pio/build/simulator_x4_pro_travel/program \
+  --stock-program .pio/build/simulator_x4_classic/program \
+  --artifacts .artifacts/travel-store-privacy
+```
+
+Host checks are built in `.artifacts/host-build` with CMake (`-S test -B
+.artifacts/host-build`) and run with `ctest --test-dir .artifacts/host-build
+--output-on-failure`. The feature defaults to off; only the Travel profiles
+add `-DCROSSPOINT_TRAVEL_VIEW=1`.
+
 Simulator screenshots and run logs are **layout/simulator evidence only** — not
 optical, panel, timing, power, battery, radio/BLE or hardware evidence.
