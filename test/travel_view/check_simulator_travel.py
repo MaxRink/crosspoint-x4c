@@ -235,10 +235,293 @@ def run_cover_grid(program: Path, artifacts_dir: Path):
     print(f"PASS {label}")
 
 
+
+HOME_TO_TRAVEL = (
+    "0:WAIT:Entering activity: Home;"
+    "300:DOWN;500:DOWN;700:DOWN;900:DOWN;1400:ENTER;"
+    "1500:WAIT:Entering activity: Travel;"
+    "250:WAIT:SYNTHETIC test card;"
+)
+
+
+def run_simulator(program: Path, sd_dir: Path, script: str, log_path: Path, extra_env=None, timeout=90):
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_VIDEODRIVER": "dummy",
+            "CROSSPOINT_SIM_SD": str(sd_dir),
+            "CROSSPOINT_SIM_SCREEN_TEXT": "1",
+            "CROSSPOINT_SIM_INPUT_SCRIPT": script,
+            "CROSSPOINT_SIM_WAIT_TIMEOUT_MS": "20000",
+        }
+    )
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(
+        [str(program)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    log_path.write_text(result.stdout, encoding="utf-8")
+    if result.returncode != 0:
+        raise AssertionError(f"{log_path.parent.name}: simulator exited {result.returncode}; see {log_path}")
+    return result.stdout
+
+
+def write_settings(sd_dir: Path, values: dict):
+    cache = sd_dir / ".crosspoint"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "settings.json").write_text(json.dumps(values), encoding="utf-8")
+    (cache / "state.json").write_text(
+        json.dumps({"openEpubPath": "", "showBootScreen": False}), encoding="utf-8"
+    )
+    return cache
+
+
+def write_transparent_overlay(path: Path, width=480, height=800):
+    row_bytes = width * 4
+    pixel_bytes = row_bytes * height
+    header = b"BM" + struct.pack("<IHHI", 54 + pixel_bytes, 0, 0, 54)
+    header += struct.pack("<IiiHHIIiiII", 40, width, height, 1, 32, 0, pixel_bytes, 2835, 2835, 0, 0)
+    # All-zero BGRA with alpha 0: a transparent overlay that would otherwise
+    # leave the pre-sleep framebuffer visible.
+    path.write_bytes(header + b"\x00" * pixel_bytes)
+
+
+def run_store_import(program: Path, artifacts_dir: Path):
+    label = f"{program.parent.name}-store-import"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    staging = sd_dir / "travel" / "import"
+    staging.mkdir(parents=True, exist_ok=True)
+    g1 = FIXTURE_DIR / FIXTURES[0]
+    g2 = FIXTURE_DIR / FIXTURES[1]
+
+    shutil.copy2(g1, staging / "card.x4ct")
+    details_bmp = run_dir / "g1-details.bmp"
+    symbol_bmp = run_dir / "g1-symbol.bmp"
+    script = HOME_TO_TRAVEL + f"150:SHOT:{details_bmp};600:ENTER;1000:SHOT:{symbol_bmp};1300:QUIT"
+    log = run_simulator(program, sd_dir, script, run_dir / "import-g1.log")
+    if "Imported 1 staged bundle" not in log or "Using active slot a generation 1" not in log:
+        raise AssertionError(f"{label}: import did not commit generation 1; see {run_dir / 'import-g1.log'}")
+    if (staging / "card.x4ct").exists():
+        raise AssertionError(f"{label}: staged g1 was not removed")
+    if not (sd_dir / "travel-data" / "a" / "manifest.cbor").is_file() or not (
+        sd_dir / "travel-data" / "a" / "commit.cbor"
+    ).is_file():
+        raise AssertionError(f"{label}: slot a files missing")
+    if struct.unpack(">Q", (sd_dir / "state" / "floor").read_bytes())[0] != 1:
+        raise AssertionError(f"{label}: floor did not advance to 1")
+    if "SYNTHETIC test card" not in log:
+        raise AssertionError(f"{label}: imported card not rendered")
+    assert_frame_matches_bmp(symbol_bmp, g1)
+
+    shutil.copy2(g2, staging / "card.x4ct")
+    symbol_bmp2 = run_dir / "g2-symbol.bmp"
+    script = HOME_TO_TRAVEL + f"600:ENTER;1000:SHOT:{symbol_bmp2};1300:QUIT"
+    log = run_simulator(program, sd_dir, script, run_dir / "import-g2.log")
+    if "Using active slot b generation 2" not in log:
+        raise AssertionError(f"{label}: generation 2 did not switch to slot b; see {run_dir / 'import-g2.log'}")
+    if (staging / "card.x4ct").exists():
+        raise AssertionError(f"{label}: staged g2 was not removed")
+    if struct.unpack(">Q", (sd_dir / "state" / "floor").read_bytes())[0] != 2:
+        raise AssertionError(f"{label}: floor did not advance to 2")
+    assert_frame_matches_bmp(symbol_bmp2, g2)
+
+    corrupt = bytearray(g1.read_bytes())
+    corrupt[-1] ^= 0xFF
+    (staging / "bad.x4ct").write_bytes(corrupt)
+    script = HOME_TO_TRAVEL + "150:QUIT"
+    log = run_simulator(program, sd_dir, script, run_dir / "import-corrupt.log")
+    if "staging import skipped: bundle-invalid (authentication-failed)" not in log:
+        raise AssertionError(f"{label}: corrupt staged import was not rejected; see {run_dir / 'import-corrupt.log'}")
+    if (staging / "bad.x4ct").exists():
+        raise AssertionError(f"{label}: rejected staged file was not cleaned")
+    if "Using active slot b generation 2" not in log:
+        raise AssertionError(f"{label}: corrupt import displaced active slot")
+
+    shutil.copy2(g1, staging / "old.x4ct")
+    log = run_simulator(program, sd_dir, script, run_dir / "import-stale.log")
+    if "staging import skipped: generation-not-advanced" not in log:
+        raise AssertionError(f"{label}: stale staged import was not rejected; see {run_dir / 'import-stale.log'}")
+    if (staging / "old.x4ct").exists():
+        raise AssertionError(f"{label}: stale staged file was not cleaned")
+    if "Using active slot b generation 2" not in log:
+        raise AssertionError(f"{label}: stale import displaced active slot")
+
+    # Corrupt the active slot; the floor still blocks the older slot, so no
+    # card may be shown (and no legacy fixture is present to fall back to).
+    manifest = sd_dir / "travel-data" / "b" / "manifest.cbor"
+    data = bytearray(manifest.read_bytes())
+    data[0] ^= 0x01
+    manifest.write_bytes(data)
+    corrupt_script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:DOWN;500:DOWN;700:DOWN;900:DOWN;1400:ENTER;"
+        "1500:WAIT:Entering activity: Travel;"
+        "250:WAIT:No readable travel card;"
+        "250:QUIT"
+    )
+    log = run_simulator(program, sd_dir, corrupt_script, run_dir / "active-corrupt.log")
+    if "SYNTHETIC test card" in log:
+        raise AssertionError(f"{label}: corrupted active slot rendered content; see {run_dir / 'active-corrupt.log'}")
+    print(f"PASS {label}")
+
+
+def run_sleep_privacy(program: Path, artifacts_dir: Path, sleep_mode: int, mode_name: str):
+    label = f"{program.parent.name}-privacy-sleep-{mode_name}"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    cache = write_settings(
+        sd_dir,
+        {"uiTheme": 0, "orientation": 0, "sleepScreen": sleep_mode, "sleepTimeoutMinutes": 10},
+    )
+    if sleep_mode in (7, 8):
+        write_transparent_overlay(sd_dir / "sleep-overlay.bmp")
+    (cache / "sleep_frame.bin").write_bytes(b"STALE" + b"\x00" * (48000 - 5))
+    script = HOME_TO_TRAVEL + "300:SLEEP;3500:ENTER"
+    log = run_simulator(
+        program,
+        sd_dir,
+        script,
+        run_dir / "sleep.log",
+        extra_env={"CROSSPOINT_SIM_INPUT_SCRIPT_AFTER_WAKE": "600:QUIT"},
+        timeout=120,
+    )
+    if "Private view foreground: neutral sleep screen, quick resume disabled" not in log:
+        raise AssertionError(f"{label}: private sleep guard did not run; see {run_dir / 'sleep.log'}")
+    if (cache / "sleep_frame.bin").exists():
+        raise AssertionError(f"{label}: sleep_frame.bin survived a private sleep")
+    if "Entering activity: Sleep" not in log:
+        raise AssertionError(f"{label}: sleep screen was not entered; see {run_dir / 'sleep.log'}")
+    sleep_tail = log.split("Entering activity: Sleep", 1)[1]
+    if "SYNTHETIC test card" in sleep_tail:
+        raise AssertionError(f"{label}: private framebuffer leaked into sleep screen; see {run_dir / 'sleep.log'}")
+    print(f"PASS {label}")
+
+
+def run_screenshot_guard(program: Path, artifacts_dir: Path):
+    label = f"{program.parent.name}-screenshot-guard"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    script = HOME_TO_TRAVEL + "200:P:500;250:DOWN:500;1200:QUIT"
+    log = run_simulator(program, sd_dir, script, run_dir / "screenshot.log")
+    if "Screenshot denied: private view foreground" not in log:
+        raise AssertionError(f"{label}: private screenshot guard did not run; see {run_dir / 'screenshot.log'}")
+    if "Screenshot saved to" in log:
+        raise AssertionError(f"{label}: private screenshot was saved; see {run_dir / 'screenshot.log'}")
+    screenshots = sd_dir / "screenshots"
+    if screenshots.exists() and list(screenshots.glob("*.bmp")):
+        raise AssertionError(f"{label}: screenshot file created in private view")
+    print(f"PASS {label}")
+
+
+def run_reader_restore(program: Path, artifacts_dir: Path):
+    label = f"{program.parent.name}-reader-restore"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    (sd_dir / "restore.txt").write_text(
+        "RESTOREMARK page one.\n\nAlpha beta gamma delta.\n", encoding="utf-8"
+    )
+    write_settings(sd_dir, {"uiTheme": 0, "orientation": 3, "fontSize": 16, "sleepScreen": 0})
+    before_bmp = run_dir / "book-before.bmp"
+    travel_bmp = run_dir / "travel-over-reader.bmp"
+    after_bmp = run_dir / "book-after.bmp"
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "300:DOWN;600:ENTER;"
+        "1200:WAIT:Entering activity: EpubReader;"
+        "2000:WAIT:SCREEN:.*RESTOREMARK;"
+        f"150:SHOT:{before_bmp};"
+        "200:ENTER:850;"
+        "1200:WAIT:Entering activity: Travel;"
+        "250:WAIT:SYNTHETIC test card;"
+        f"150:SHOT:{travel_bmp};"
+        "250:BACK;"
+        "1500:WAIT:SCREEN:.*RESTOREMARK;"
+        f"150:SHOT:{after_bmp};"
+        "250:QUIT"
+    )
+    log = run_simulator(program, sd_dir, script, run_dir / "restore.log", timeout=120)
+    reader_entries = sum(
+        1
+        for line in log.splitlines()
+        if not line.startswith("[SIM]") and "[ACT] Entering activity: EpubReader" in line
+    )
+    if reader_entries != 1:
+        raise AssertionError(
+            f"{label}: reader activity was entered {reader_entries} times instead of restored; "
+            f"see {run_dir / 'restore.log'}"
+        )
+    if "Entering activity: Travel" not in log or "SYNTHETIC test card" not in log:
+        raise AssertionError(f"{label}: Travel shortcut did not open; see {run_dir / 'restore.log'}")
+    tail = log.split("[ACT] Entering activity: Travel", 1)[1]
+    if "[ACT] Entering activity: EpubReader" in tail:
+        raise AssertionError(f"{label}: Back relaunched reader; see {run_dir / 'restore.log'}")
+    if not all(path.is_file() for path in (before_bmp, travel_bmp, after_bmp)):
+        raise AssertionError(f"{label}: missing screenshots")
+    if before_bmp.read_bytes() != after_bmp.read_bytes():
+        raise AssertionError(f"{label}: restored page differs from prior page; see {run_dir}")
+    settings = json.loads((sd_dir / ".crosspoint" / "settings.json").read_text(encoding="utf-8"))
+    if settings.get("orientation") != 3 or settings.get("fontSize") != 16:
+        raise AssertionError(f"{label}: reader rotation/font changed after Back: {settings}")
+    print(f"PASS {label}")
+
+
+
+def run_stock_home(program: Path, artifacts_dir: Path):
+    label = f"{program.parent.name}-stock-home"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    home_bmp = run_dir / "home.bmp"
+    script = f"0:WAIT:Entering activity: Home;300:SHOT:{home_bmp};600:QUIT"
+    log = run_simulator(program, sd_dir, script, run_dir / "home.log")
+    home_screens = [line for line in log.splitlines() if line.startswith("[SIM] SCREEN:")]
+    if not home_screens or "Entering activity: Home" not in log:
+        raise AssertionError(f"{label}: Home did not render; see {run_dir / 'home.log'}")
+    if any("Travel" in line for line in home_screens):
+        raise AssertionError(f"{label}: feature-off Home exposed Travel; see {run_dir / 'home.log'}")
+    if not home_bmp.is_file():
+        raise AssertionError(f"{label}: missing Home screenshot")
+    binary = program.read_bytes()
+    for needle in (
+        b"No readable travel card",
+        b"Using active slot",
+        b"travel-data/a",
+        b"SCREENSHOT_DENIED",
+        b"Screenshot denied: private view foreground",
+    ):
+        if needle in binary:
+            raise AssertionError(f"{label}: feature-off binary contains {needle!r}")
+    print(f"PASS {label}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", action="append", required=True, type=Path)
     parser.add_argument("--cover-grid-program", action="append", type=Path, default=[])
+    parser.add_argument("--stock-program", action="append", type=Path, default=[])
     parser.add_argument("--fixture", action="append", choices=FIXTURES)
     parser.add_argument("--artifacts", type=Path, default=None)
     args = parser.parse_args()
@@ -246,6 +529,7 @@ def main():
     fixtures = [FIXTURE_DIR / name for name in (args.fixture or FIXTURES)]
     programs = [program.resolve() for program in args.program]
     cover_grid_programs = [program.resolve() for program in args.cover_grid_program]
+    stock_programs = [program.resolve() for program in args.stock_program]
     temp_dir = None
     if args.artifacts is None:
         temp_dir = tempfile.TemporaryDirectory(prefix="crosspoint-travel-sim-")
@@ -272,6 +556,22 @@ def main():
             except AssertionError as error:
                 print(f"FAIL {error}", file=sys.stderr)
                 failures += 1
+        for check in (
+            run_store_import,
+            run_screenshot_guard,
+            run_reader_restore,
+        ):
+            try:
+                check(program, artifacts_dir)
+            except AssertionError as error:
+                print(f"FAIL {error}", file=sys.stderr)
+                failures += 1
+        for mode, mode_name in ((6, "quick-resume"), (7, "transparent"), (8, "cover-transparent")):
+            try:
+                run_sleep_privacy(program, artifacts_dir, mode, mode_name)
+            except AssertionError as error:
+                print(f"FAIL {error}", file=sys.stderr)
+                failures += 1
     for program in cover_grid_programs:
         if not program.is_file():
             print(f"FAIL missing cover-grid program {program}", file=sys.stderr)
@@ -279,6 +579,16 @@ def main():
             continue
         try:
             run_cover_grid(program, artifacts_dir)
+        except AssertionError as error:
+            print(f"FAIL {error}", file=sys.stderr)
+            failures += 1
+    for program in stock_programs:
+        if not program.is_file():
+            print(f"FAIL missing stock program {program}", file=sys.stderr)
+            failures += 1
+            continue
+        try:
+            run_stock_home(program, artifacts_dir)
         except AssertionError as error:
             print(f"FAIL {error}", file=sys.stderr)
             failures += 1
