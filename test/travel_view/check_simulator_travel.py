@@ -36,6 +36,35 @@ EXPECTED_TEXT = (
 SCREEN_SIZE = (480, 800)
 
 
+def write_minimal_xtc(path: Path):
+    """Write a tiny valid one-page 480x800 1-bit XTC book (synthetic)."""
+    page_width, page_height = 480, 800
+    data_size = page_width * page_height // 8
+    header = struct.pack(
+        "<IBBHBBBB I Q Q Q Q I I",
+        0x00435458,  # XTC\0
+        1,
+        0,
+        1,  # one page
+        0,
+        0,
+        0,
+        0,  # no metadata/thumbnails/chapters
+        0,
+        0,
+        56,  # page table offset
+        72,  # data offset (56 + 16)
+        0,
+        0,
+        0,  # padding
+    )
+    assert len(header) == 56
+    entry = struct.pack("<QIHH", 72, 22 + data_size, page_width, page_height)
+    page_header = struct.pack("<IHHBBIQ", 0x00475458, page_width, page_height, 0, 0, data_size, 0)
+    assert len(page_header) == 22
+    path.write_bytes(header + entry + page_header + b"\xff" * data_size)
+
+
 def read_bmp(path: Path):
     data = path.read_bytes()
     if data[:2] != b"BM":
@@ -257,15 +286,22 @@ def run_simulator(program: Path, sd_dir: Path, script: str, log_path: Path, extr
     )
     if extra_env:
         env.update(extra_env)
-    result = subprocess.run(
-        [str(program)],
-        cwd=str(REPO_ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            [str(program)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        partial = error.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        log_path.write_text(partial, encoding="utf-8")
+        raise AssertionError(f"{log_path.parent.name}: simulator timed out after {timeout}s; see {log_path}") from error
     log_path.write_text(result.stdout, encoding="utf-8")
     if result.returncode != 0:
         raise AssertionError(f"{log_path.parent.name}: simulator exited {result.returncode}; see {log_path}")
@@ -299,6 +335,9 @@ def run_store_import(program: Path, artifacts_dir: Path):
     sd_dir = run_dir / "sd"
     staging = sd_dir / "travel" / "import"
     staging.mkdir(parents=True, exist_ok=True)
+    # A directory whose name looks like a bundle must be skipped, not treated
+    # as an I/O error that aborts the whole staging import.
+    (staging / "000-dir.x4ct").mkdir()
     g1 = FIXTURE_DIR / FIXTURES[0]
     g2 = FIXTURE_DIR / FIXTURES[1]
 
@@ -311,6 +350,8 @@ def run_store_import(program: Path, artifacts_dir: Path):
         raise AssertionError(f"{label}: import did not commit generation 1; see {run_dir / 'import-g1.log'}")
     if (staging / "card.x4ct").exists():
         raise AssertionError(f"{label}: staged g1 was not removed")
+    if not (staging / "000-dir.x4ct").is_dir():
+        raise AssertionError(f"{label}: staging directory entry was not left intact")
     if not (sd_dir / "travel-data" / "a" / "manifest.cbor").is_file() or not (
         sd_dir / "travel-data" / "a" / "commit.cbor"
     ).is_file():
@@ -409,6 +450,53 @@ def run_sleep_privacy(program: Path, artifacts_dir: Path, sleep_mode: int, mode_
     print(f"PASS {label}")
 
 
+def run_private_sleep_wake_routing(program: Path, artifacts_dir: Path):
+    """Sleeping from Travel over a reader must not wake straight into the book."""
+    label = f"{program.parent.name}-private-sleep-wake-routing"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    (sd_dir / "restore.txt").write_text("RESTOREMARK page one.\n", encoding="utf-8")
+    cache = write_settings(sd_dir, {"uiTheme": 0, "orientation": 0, "fontSize": 16, "sleepScreen": 6})
+    (cache / "sleep_frame.bin").write_bytes(b"STALE" + b"\x00" * (48000 - 5))
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "300:DOWN;600:ENTER;"
+        "1200:WAIT:Entering activity: EpubReader;"
+        "2000:WAIT:SCREEN:.*RESTOREMARK;"
+        "200:ENTER:850;"
+        "1200:WAIT:Entering activity: Travel;"
+        "250:WAIT:SYNTHETIC test card;"
+        "200:SLEEP;"
+        "1200:ENTER"
+    )
+    log = run_simulator(
+        program,
+        sd_dir,
+        script,
+        run_dir / "wake-routing.log",
+        extra_env={"CROSSPOINT_SIM_INPUT_SCRIPT_AFTER_WAKE": "0:WAIT:Entering activity: Home;300:QUIT"},
+        timeout=120,
+    )
+    if "Private view foreground: neutral sleep screen, quick resume disabled" not in log:
+        raise AssertionError(f"{label}: private sleep guard did not run; see {run_dir / 'wake-routing.log'}")
+    if (cache / "sleep_frame.bin").exists():
+        raise AssertionError(f"{label}: sleep_frame.bin survived private sleep")
+    if "Entering deep sleep" not in log:
+        raise AssertionError(f"{label}: simulator did not enter deep sleep; see {run_dir / 'wake-routing.log'}")
+    wake_log = log.split("Entering deep sleep", 1)[1]
+    if "Entering activity: Home" not in wake_log or "Entering activity: EpubReader" in wake_log:
+        raise AssertionError(f"{label}: wake routed into reader behind private view; see {run_dir / 'wake-routing.log'}")
+    if "SYNTHETIC test card" in wake_log:
+        raise AssertionError(f"{label}: private card content appeared after wake; see {run_dir / 'wake-routing.log'}")
+    print(f"PASS {label}")
+
+
 def run_screenshot_guard(program: Path, artifacts_dir: Path):
     label = f"{program.parent.name}-screenshot-guard"
     run_dir = artifacts_dir / label
@@ -487,6 +575,200 @@ def run_reader_restore(program: Path, artifacts_dir: Path):
     print(f"PASS {label}")
 
 
+def run_reader_short_press(program: Path, artifacts_dir: Path):
+    """Short Confirm keeps the stock reader menu and never opens Travel."""
+    label = f"{program.parent.name}-reader-short-press"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    (sd_dir / "restore.txt").write_text("RESTOREMARK page one.\n", encoding="utf-8")
+    write_settings(sd_dir, {"uiTheme": 0, "orientation": 0, "fontSize": 16, "sleepScreen": 0})
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "300:DOWN;600:ENTER;"
+        "1200:WAIT:Entering activity: EpubReader;"
+        "2000:WAIT:SCREEN:.*RESTOREMARK;"
+        "200:ENTER:80;"
+        "1000:WAIT:Entering activity: EpubReaderMenu;"
+        "200:BACK;"
+        "600:QUIT"
+    )
+    log = run_simulator(program, sd_dir, script, run_dir / "short-press.log", timeout=90)
+    if "Entering activity: Travel" in log:
+        raise AssertionError(f"{label}: short Confirm opened Travel; see {run_dir / 'short-press.log'}")
+    if "Entering activity: EpubReaderMenu" not in log:
+        raise AssertionError(f"{label}: short Confirm did not keep stock menu; see {run_dir / 'short-press.log'}")
+    print(f"PASS {label}")
+
+
+def run_reader_hold_negative(program: Path, artifacts_dir: Path, long_press_mode: int = 2):
+    """Confirm-hold must not open Travel when the long-press setting is not disabled."""
+    label = f"{program.parent.name}-reader-hold-negative"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    (sd_dir / "restore.txt").write_text("RESTOREMARK page one.\n", encoding="utf-8")
+    write_settings(
+        sd_dir,
+        {"uiTheme": 0, "orientation": 0, "fontSize": 16, "sleepScreen": 0,
+         "longPressMenuFunction": long_press_mode},
+    )
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "300:DOWN;600:ENTER;"
+        "1200:WAIT:Entering activity: EpubReader;"
+        "2000:WAIT:SCREEN:.*RESTOREMARK;"
+        "200:ENTER:850;"
+        "900:QUIT"
+    )
+    log = run_simulator(program, sd_dir, script, run_dir / "hold-negative.log", timeout=90)
+    if "Entering activity: Travel" in log:
+        raise AssertionError(f"{label}: Travel opened despite long-press action setting; see {run_dir / 'hold-negative.log'}")
+    if "Entering activity: EpubReader" not in log:
+        raise AssertionError(f"{label}: reader did not open; see {run_dir / 'hold-negative.log'}")
+    print(f"PASS {label}")
+
+
+def run_xtc_restore(program: Path, artifacts_dir: Path):
+    """XTC Confirm short/hold use the same gating and Back restores live reader."""
+    label = f"{program.parent.name}-xtc-restore"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    write_minimal_xtc(sd_dir / "restore.xtc")
+    write_settings(sd_dir, {"uiTheme": 0, "orientation": 0, "fontSize": 16, "sleepScreen": 0})
+    pre_short_bmp = run_dir / "xtc-pre-short.bmp"
+    before_bmp = run_dir / "xtc-before.bmp"
+    travel_bmp = run_dir / "xtc-travel.bmp"
+    after_bmp = run_dir / "xtc-after.bmp"
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "400:DOWN;700:ENTER;"
+        "1500:WAIT:Entering activity: XtcReader;"
+        f"300:SHOT:{pre_short_bmp};"
+        "500:ENTER:80;"
+        f"800:SHOT:{before_bmp};"
+        "1000:ENTER:850;"
+        "2000:WAIT:Entering activity: Travel;"
+        "250:WAIT:SYNTHETIC test card;"
+        f"150:SHOT:{travel_bmp};"
+        "250:BACK;"
+        "1500:SHOT:" + str(after_bmp) + ";"
+        "1800:QUIT"
+    )
+    log = run_simulator(program, sd_dir, script, run_dir / "restore.log", timeout=120)
+    xtc_entries = sum(
+        1 for line in log.splitlines()
+        if not line.startswith("[SIM]") and "[ACT] Entering activity: XtcReader" in line
+    )
+    if xtc_entries != 1:
+        raise AssertionError(f"{label}: XTC reader entered {xtc_entries} times; see {run_dir / 'restore.log'}")
+    travel_entries = sum(
+        1
+        for line in log.splitlines()
+        if not line.startswith("[SIM]") and "[ACT] Entering activity: Travel" in line
+    )
+    if travel_entries != 1 or "SYNTHETIC test card" not in log:
+        raise AssertionError(f"{label}: XTC hold did not open Travel once; see {run_dir / 'restore.log'}")
+    if not all(path.is_file() for path in (pre_short_bmp, before_bmp, travel_bmp, after_bmp)):
+        raise AssertionError(f"{label}: missing screenshots")
+    if pre_short_bmp.read_bytes() != before_bmp.read_bytes():
+        raise AssertionError(f"{label}: short Confirm press changed XTC page; see {run_dir}")
+    if before_bmp.read_bytes() != after_bmp.read_bytes():
+        raise AssertionError(f"{label}: XTC page differed after Back; see {run_dir}")
+    print(f"PASS {label}")
+
+
+
+def run_overlay_privacy(program: Path, artifacts_dir: Path):
+    """Private Travel under a partial non-private overlay must stay private."""
+    label = f"{program.parent.name}-overlay-privacy"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    travel_dir = sd_dir / "travel"
+    travel_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(FIXTURE_DIR / FIXTURES[0], travel_dir / FIXTURES[0])
+    cache = write_settings(
+        sd_dir,
+        {"uiTheme": 0, "orientation": 0, "sleepScreen": 6, "sleepTimeoutMinutes": 10},
+    )
+    (cache / "sleep_frame.bin").write_bytes(b"STALE" + b"\x00" * (48000 - 5))
+    script = (
+        HOME_TO_TRAVEL
+        + "250:SWIPE:240,10,240,400,200;"
+        + "650:WAIT:Entering activity: FrontlightPanel;"
+        + "200:P:500;250:DOWN:500;"
+        + "1200:SLEEP;3700:ENTER"
+    )
+    log = run_simulator(
+        program,
+        sd_dir,
+        script,
+        run_dir / "overlay.log",
+        extra_env={"CROSSPOINT_SIM_INPUT_SCRIPT_AFTER_WAKE": "600:QUIT"},
+        timeout=120,
+    )
+    if "Entering activity: FrontlightPanel" not in log:
+        raise AssertionError(f"{label}: frontlight overlay did not open; see {run_dir / 'overlay.log'}")
+    if "Screenshot denied: private view foreground" not in log or "Screenshot saved to" in log:
+        raise AssertionError(f"{label}: private overlay screenshot not denied; see {run_dir / 'overlay.log'}")
+    if (cache / "sleep_frame.bin").exists():
+        raise AssertionError(f"{label}: sleep_frame.bin survived private overlay sleep")
+    if "Private view foreground: neutral sleep screen, quick resume disabled" not in log:
+        raise AssertionError(f"{label}: private overlay sleep guard did not run; see {run_dir / 'overlay.log'}")
+    if "Entering activity: Sleep" not in log:
+        raise AssertionError(f"{label}: sleep screen was not entered; see {run_dir / 'overlay.log'}")
+    sleep_tail = log.split("Entering activity: Sleep", 1)[1]
+    if "SYNTHETIC test card" in sleep_tail:
+        raise AssertionError(f"{label}: private frame leaked through overlay sleep; see {run_dir / 'overlay.log'}")
+    screenshots = sd_dir / "screenshots"
+    if screenshots.exists() and list(screenshots.glob("*.bmp")):
+        raise AssertionError(f"{label}: overlay screenshot file created in private view")
+    print(f"PASS {label}")
+
+
+def run_touch_reader_guard(program: Path, artifacts_dir: Path):
+    """Touch boards keep stock reader Confirm behavior (Travel hold disabled)."""
+    label = f"{program.parent.name}-touch-reader-guard"
+    run_dir = artifacts_dir / label
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sd_dir = run_dir / "sd"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    (sd_dir / "restore.txt").write_text("RESTOREMARK page one.\n", encoding="utf-8")
+    write_settings(
+        sd_dir,
+        {"uiTheme": 0, "orientation": 0, "fontSize": 16, "sleepScreen": 0,
+         "longPressMenuFunction": 1},
+    )
+    script = (
+        "0:WAIT:Entering activity: Home;"
+        "300:ENTER;"
+        "800:WAIT:Entering activity: FileBrowser;"
+        "300:DOWN;600:ENTER;"
+        "1200:WAIT:Entering activity: EpubReader;"
+        "2000:WAIT:SCREEN:.*RESTOREMARK;"
+        "200:ENTER:850;"
+        "900:QUIT"
+    )
+    log = run_simulator(program, sd_dir, script, run_dir / "touch-guard.log", timeout=90)
+    if "Entering activity: Travel" in log:
+        raise AssertionError(f"{label}: Travel hold triggered on touch board; see {run_dir / 'touch-guard.log'}")
+    if "Entering activity: EpubReader" not in log:
+        raise AssertionError(f"{label}: reader did not open; see {run_dir / 'touch-guard.log'}")
+    print(f"PASS {label}")
+
 
 def run_stock_home(program: Path, artifacts_dir: Path):
     label = f"{program.parent.name}-stock-home"
@@ -521,6 +803,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", action="append", required=True, type=Path)
     parser.add_argument("--cover-grid-program", action="append", type=Path, default=[])
+    parser.add_argument("--overlay-program", action="append", type=Path, default=[])
     parser.add_argument("--stock-program", action="append", type=Path, default=[])
     parser.add_argument("--fixture", action="append", choices=FIXTURES)
     parser.add_argument("--artifacts", type=Path, default=None)
@@ -529,6 +812,7 @@ def main():
     fixtures = [FIXTURE_DIR / name for name in (args.fixture or FIXTURES)]
     programs = [program.resolve() for program in args.program]
     cover_grid_programs = [program.resolve() for program in args.cover_grid_program]
+    overlay_programs = [program.resolve() for program in args.overlay_program]
     stock_programs = [program.resolve() for program in args.stock_program]
     temp_dir = None
     if args.artifacts is None:
@@ -560,6 +844,10 @@ def main():
             run_store_import,
             run_screenshot_guard,
             run_reader_restore,
+            run_reader_short_press,
+            run_reader_hold_negative,
+            run_xtc_restore,
+            run_private_sleep_wake_routing,
         ):
             try:
                 check(program, artifacts_dir)
@@ -582,6 +870,17 @@ def main():
         except AssertionError as error:
             print(f"FAIL {error}", file=sys.stderr)
             failures += 1
+    for program in overlay_programs:
+        if not program.is_file():
+            print(f"FAIL missing overlay program {program}", file=sys.stderr)
+            failures += 1
+            continue
+        for check in (run_overlay_privacy, run_touch_reader_guard):
+            try:
+                check(program, artifacts_dir)
+            except AssertionError as error:
+                print(f"FAIL {error}", file=sys.stderr)
+                failures += 1
     for program in stock_programs:
         if not program.is_file():
             print(f"FAIL missing stock program {program}", file=sys.stderr)
