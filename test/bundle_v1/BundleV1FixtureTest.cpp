@@ -236,3 +236,20 @@ TEST(BundleV1Fixture, RejectsInvalidArguments) {
   EXPECT_TRUE(bundle_test::statusIs(travelcore::parseBundle({bundle.data(), bundle.size()}, {nullptr, 1}, manifest),
                                     Status::InvalidArgument));
 }
+
+TEST(BundleV1Fixture, ParseManifestMatchesAuthenticatedMetadataWithoutAssetBytes) {
+  const Bytes bundle = bundle_test::readFixture("synthetic-g1.x4ct");
+  ASSERT_FALSE(bundle.empty());
+  const uint32_t manifestLength = (static_cast<uint32_t>(bundle[5]) << 24) |
+                                  (static_cast<uint32_t>(bundle[6]) << 16) |
+                                  (static_cast<uint32_t>(bundle[7]) << 8) | static_cast<uint32_t>(bundle[8]);
+  Manifest manifest;
+  ASSERT_EQ(travelcore::parseManifest({bundle.data() + 9, manifestLength}, manifest), Status::Ok);
+  ASSERT_EQ(manifest.items.size(), 1U);
+  EXPECT_EQ(manifest.generation, 1U);
+  ASSERT_EQ(manifest.assets.size(), 2U);
+  EXPECT_EQ(manifest.assets[0].declaredSize, bundle_test::SYNTHETIC_TEXT.size());
+  EXPECT_EQ(manifest.assets[1].declaredSize, 48000U);
+  EXPECT_EQ(manifest.assets[1].data.size, 0U);
+  EXPECT_EQ(manifest.assets[1].data.data, nullptr);
+}

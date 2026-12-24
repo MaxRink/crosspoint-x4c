@@ -603,8 +603,9 @@ bool kindAuthorityAllowed(const ItemKind kind, const Authority authority) {
 
 class ManifestParser {
  public:
-  ManifestParser(const uint8_t* manifest, size_t manifestSize, const uint8_t* blob, size_t blobSize)
-      : cursor_(manifest, manifestSize), blob_(blob), blobSize_(blobSize) {}
+  ManifestParser(const uint8_t* manifest, size_t manifestSize, const uint8_t* blob, size_t blobSize,
+                 const bool verifyBlob = true)
+      : cursor_(manifest, manifestSize), blob_(blob), blobSize_(blobSize), verifyBlob_(verifyBlob) {}
 
   Status parse(Manifest& manifest) { return parseRoot(manifest); }
 
@@ -835,7 +836,7 @@ class ManifestParser {
       }
       manifest.assets.push_back(std::move(asset));
     }
-    if (assetOffset_ != blobSize_) return Status::TrailingAssetBytes;
+    if (verifyBlob_ && assetOffset_ != blobSize_) return Status::TrailingAssetBytes;
     return Status::Ok;
   }
 
@@ -897,33 +898,39 @@ class ManifestParser {
     if (status != Status::Ok) return status;
 
     if (size > BUNDLE_TRANSFER_LIMIT) return Status::InvalidAsset;
-    if (size > static_cast<uint64_t>(blobSize_ - assetOffset_)) return Status::AssetSizeMismatch;
-    asset.data = {blob_ + assetOffset_, static_cast<size_t>(size)};
-    assetOffset_ += asset.data.size;
-
-    const Sha256Digest actualDigest = sha256(asset.data);
-    if (actualDigest != digest) return Status::AssetDigestMismatch;
+    asset.declaredSize = static_cast<uint32_t>(size);
     asset.sha256 = digest;
+
+    if (verifyBlob_) {
+      if (size > static_cast<uint64_t>(blobSize_ - assetOffset_)) return Status::AssetSizeMismatch;
+      asset.data = {blob_ + assetOffset_, static_cast<size_t>(size)};
+      assetOffset_ += asset.data.size;
+
+      const Sha256Digest actualDigest = sha256(asset.data);
+      if (actualDigest != digest) return Status::AssetDigestMismatch;
+    }
 
     if (asset.role == AssetRole::Symbol) {
       if (!hasWidth || !hasHeight) return Status::InvalidAsset;
       const bool validGeometry = (width == 480 && height == 800) || (width == 800 && height == 480);
       if (!validGeometry) return Status::InvalidAsset;
       if (size != BUNDLE_FRAME_BYTES) return Status::InvalidAsset;
-      bool nonBlank = false;
-      for (size_t i = 0; i < asset.data.size; ++i) {
-        if (asset.data.data[i] != 0) {
-          nonBlank = true;
-          break;
+      if (verifyBlob_) {
+        bool nonBlank = false;
+        for (size_t i = 0; i < asset.data.size; ++i) {
+          if (asset.data.data[i] != 0) {
+            nonBlank = true;
+            break;
+          }
         }
+        if (!nonBlank) return Status::BlankFrame;
       }
-      if (!nonBlank) return Status::BlankFrame;
       asset.hasDimensions = true;
       asset.width = static_cast<uint32_t>(width);
       asset.height = static_cast<uint32_t>(height);
     } else {
       if (hasWidth || hasHeight) return Status::InvalidAsset;
-      if (!isUtf8(asset.data.data, asset.data.size)) return Status::InvalidUtf8;
+      if (verifyBlob_ && !isUtf8(asset.data.data, asset.data.size)) return Status::InvalidUtf8;
       asset.hasDimensions = false;
     }
     return Status::Ok;
@@ -1050,6 +1057,7 @@ class ManifestParser {
   Cursor cursor_;
   const uint8_t* blob_;
   size_t blobSize_;
+  bool verifyBlob_;
   size_t assetOffset_ = 0;
 };
 
@@ -1177,6 +1185,25 @@ Status parseBundle(const ByteRange bundle, const ByteRange key, Manifest& out) {
   ManifestParser parser(manifest, manifestLength, manifest + manifestLength, blobLength);
   status = parser.parse(parsed);
   if (status != Status::Ok) return status;
+
+  out = std::move(parsed);
+  return Status::Ok;
+}
+
+Status parseManifest(const ByteRange manifest, Manifest& out) {
+  out = Manifest{};
+  if (!validRange(manifest)) return Status::InvalidArgument;
+  Status status = scanCanonicalCbor(manifest.data, manifest.size);
+  if (status != Status::Ok) return status;
+
+  Manifest parsed;
+  ManifestParser parser(manifest.data, manifest.size, nullptr, 0, false);
+  status = parser.parse(parsed);
+  if (status != Status::Ok) return status;
+
+  uint64_t total = manifest.size;
+  for (const Asset& asset : parsed.assets) total += asset.declaredSize;
+  if (total > BUNDLE_TRANSFER_LIMIT) return Status::TransferTooLarge;
 
   out = std::move(parsed);
   return Status::Ok;

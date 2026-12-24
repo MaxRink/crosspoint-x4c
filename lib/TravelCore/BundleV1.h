@@ -108,7 +108,10 @@ struct Asset {
   uint32_t width = 0;
   uint32_t height = 0;
   BundleDigest sha256{};
+  // Exact descriptor size. Set even when the asset bytes are not contiguous.
+  uint32_t declaredSize = 0;
   // Exact asset bytes borrowed from the bundle buffer passed to parseBundle.
+  // Empty after parseManifest().
   ByteRange data{};
 };
 
@@ -162,5 +165,12 @@ struct Manifest {
 // plus asset blob, capped at 4 MiB) to be contiguous. That is host/test-only on
 // the ~380 KB-RAM target; firmware use needs a streaming API first.
 Status parseBundle(ByteRange bundle, ByteRange key, Manifest& out);
+
+// Decodes and schema-validates an already-authenticated manifest without
+// needing the asset blob contiguous. Descriptor size/geometry/role/ownership
+// checks still run; callers must verify each asset file's bytes against
+// Asset::sha256 and Asset::declaredSize and check UTF-8/frame content before
+// display. Asset::data is left empty. On failure `out` is reset.
+Status parseManifest(ByteRange manifest, Manifest& out);
 
 }  // namespace travelcore

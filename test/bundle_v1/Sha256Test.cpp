@@ -133,3 +133,18 @@ TEST(HmacSha256, PartsConcatenate) {
   travelcore::hmacSha256({key.data(), key.size()}, parts, 2, split);
   EXPECT_EQ(toHex(split), toHex(hmacOf(key, "bundle-auth")));
 }
+
+TEST(HmacSha256, StreamingChunksMatchOneShot) {
+  const std::vector<uint8_t> key = fromHex("00112233445566778899aabbccddeeff");
+  const std::string message = "streamed bundle auth parts across several chunks";
+  travelcore::HmacSha256 hmac({key.data(), key.size()});
+  size_t offset = 0;
+  while (offset < message.size()) {
+    const size_t chunk = std::min<size_t>(7, message.size() - offset);
+    hmac.update({reinterpret_cast<const uint8_t*>(message.data() + offset), chunk});
+    offset += chunk;
+  }
+  Sha256Digest streamed{};
+  hmac.finish(streamed);
+  EXPECT_EQ(streamed, hmacOf(key, message));
+}

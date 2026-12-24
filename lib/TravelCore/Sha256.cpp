@@ -144,39 +144,47 @@ Sha256Digest sha256(ByteRange data) {
   return digest;
 }
 
-void hmacSha256(ByteRange key, const ByteRange* parts, size_t partCount, Sha256Digest& digest) {
+HmacSha256::HmacSha256(const ByteRange key) {
   std::array<uint8_t, 64> block{};
-  Sha256Digest keyDigest{};
   if (key.size > block.size()) {
-    keyDigest = sha256(key);
+    Sha256Digest keyDigest = sha256(key);
     std::memcpy(block.data(), keyDigest.data(), keyDigest.size());
+    secureZero(keyDigest.data(), keyDigest.size());
   } else if (key.size != 0) {
     std::memcpy(block.data(), key.data, key.size);
   }
-
-  std::array<uint8_t, 64> innerPad{};
-  std::array<uint8_t, 64> outerPad{};
   for (size_t i = 0; i < block.size(); ++i) {
-    innerPad[i] = static_cast<uint8_t>(block[i] ^ 0x36U);
-    outerPad[i] = static_cast<uint8_t>(block[i] ^ 0x5cU);
+    innerPad_[i] = static_cast<uint8_t>(block[i] ^ 0x36U);
+    outerPad_[i] = static_cast<uint8_t>(block[i] ^ 0x5cU);
   }
-
-  Sha256 inner;
-  inner.update({innerPad.data(), innerPad.size()});
-  for (size_t i = 0; i < partCount; ++i) inner.update(parts[i]);
-  Sha256Digest innerDigest{};
-  inner.finish(innerDigest);
-
-  Sha256 outer;
-  outer.update({outerPad.data(), outerPad.size()});
-  outer.update({innerDigest.data(), innerDigest.size()});
-  outer.finish(digest);
-
   secureZero(block.data(), block.size());
-  secureZero(keyDigest.data(), keyDigest.size());
-  secureZero(innerPad.data(), innerPad.size());
-  secureZero(outerPad.data(), outerPad.size());
+  inner_.update({innerPad_.data(), innerPad_.size()});
+  outer_.update({outerPad_.data(), outerPad_.size()});
+}
+
+HmacSha256::~HmacSha256() {
+  secureZero(innerPad_.data(), innerPad_.size());
+  secureZero(outerPad_.data(), outerPad_.size());
+}
+
+void HmacSha256::update(const ByteRange data) {
+  if (!finished_) inner_.update(data);
+}
+
+void HmacSha256::finish(Sha256Digest& digest) {
+  if (finished_) return;
+  finished_ = true;
+  Sha256Digest innerDigest{};
+  inner_.finish(innerDigest);
+  outer_.update({innerDigest.data(), innerDigest.size()});
+  outer_.finish(digest);
   secureZero(innerDigest.data(), innerDigest.size());
+}
+
+void hmacSha256(ByteRange key, const ByteRange* parts, size_t partCount, Sha256Digest& digest) {
+  HmacSha256 hmac(key);
+  for (size_t i = 0; i < partCount; ++i) hmac.update(parts[i]);
+  hmac.finish(digest);
 }
 
 }  // namespace travelcore

@@ -31,6 +31,25 @@ class Sha256 {
 
 Sha256Digest sha256(ByteRange data);
 
+// Incremental HMAC-SHA256 for streaming a bundle envelope in bounded chunks.
+class HmacSha256 {
+ public:
+  explicit HmacSha256(ByteRange key);
+  ~HmacSha256();
+  HmacSha256(const HmacSha256&) = delete;
+  HmacSha256& operator=(const HmacSha256&) = delete;
+
+  void update(ByteRange data);
+  void finish(Sha256Digest& digest);
+
+ private:
+  std::array<uint8_t, 64> innerPad_{};
+  std::array<uint8_t, 64> outerPad_{};
+  Sha256 inner_;
+  Sha256 outer_;
+  bool finished_ = false;
+};
+
 // HMAC-SHA256 over the concatenation of parts[0..partCount). A zero-length key
 // is valid (HMAC pads it); empty parts are skipped.
 void hmacSha256(ByteRange key, const ByteRange* parts, size_t partCount, Sha256Digest& digest);
