@@ -8,9 +8,12 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <TrustedTime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 
 #include "DisplayPolicy.h"
@@ -23,17 +26,27 @@
 
 namespace {
 
+#ifdef SIMULATOR
 constexpr char DEFAULT_BUNDLE_PATH[] = "/travel/synthetic-g1.x4ct";
-// Details text is laid out synchronously on the render task; longer assets are
-// omitted in this slice rather than copied into a second large buffer.
-constexpr size_t MAX_DISPLAY_TEXT_BYTES = 4096;
-
 // Public reference-kit test key from x4c-travel/fixtures/keys/synthetic.json.
-// Synthetic fixtures only; never use for private content.
+// Synthetic simulator fixtures only; never compiled into device builds and
+// never used for private content.
 constexpr std::array<uint8_t, 32> SYNTHETIC_TEST_KEY = {
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 };
+
+travelcore::ReaderTimePolicy currentReaderTimePolicy() {
+  travelcore::ReaderTimePolicy time;
+  time.now = trustedtime::trustedNow();
+  time.trusted = time.now != 0;
+  return time;
+}
+#endif
+
+// Details text is laid out synchronously on the render task; longer assets are
+// omitted in this slice rather than copied into a second large buffer.
+constexpr size_t MAX_DISPLAY_TEXT_BYTES = 4096;
 
 bool textAllowed(const travelcore::ByteRange data) {
   if (data.size == 0) return true;
@@ -85,8 +98,10 @@ std::string TravelActivity::defaultBundlePath() {
       overridePath != nullptr && overridePath[0] != '\0') {
     return overridePath;
   }
-#endif
   return DEFAULT_BUNDLE_PATH;
+#else
+  return {};
+#endif
 }
 
 bool TravelActivity::hasFixtureOverride() {
@@ -96,6 +111,22 @@ bool TravelActivity::hasFixtureOverride() {
 #else
   return false;
 #endif
+}
+
+void TravelActivity::clearTransientData() {
+  if (symbolBytes) {
+    std::memset(symbolBytes.get(), 0, travelcore::BUNDLE_FRAME_BYTES);
+    symbolBytes.reset();
+  }
+  symbolData = {};
+  std::fill(label.begin(), label.end(), '\0');
+  label.clear();
+  std::fill(detailsText.begin(), detailsText.end(), '\0');
+  detailsText.clear();
+  symbolWidth = 0;
+  symbolHeight = 0;
+  hasDetails = false;
+  hasSymbol = false;
 }
 
 void TravelActivity::onEnter() {
@@ -108,48 +139,35 @@ void TravelActivity::onEnter() {
 }
 
 void TravelActivity::prepareForSleep() {
-  // Drop transient card content before plugin/network sleep work. Sleep
-  // proceeds to SleepActivity, which renders a neutral frame.
-  symbolBytes.reset();
-  symbolData = {};
-  label.clear();
-  detailsText.clear();
-  hasDetails = false;
-  hasSymbol = false;
+  // Drop and wipe transient card content before plugin/network sleep work.
+  // Sleep proceeds to SleepActivity, which renders a neutral frame.
+  clearTransientData();
+  renderer.clearScreen();
 }
 
 void TravelActivity::onExit() {
   Activity::onExit();
-  symbolBytes.reset();
-  label.clear();
-  detailsText.clear();
-  symbolData = {};
-  symbolWidth = 0;
-  symbolHeight = 0;
-  hasDetails = false;
-  hasSymbol = false;
+  clearTransientData();
   renderer.setOrientation(static_cast<GfxRenderer::Orientation>(savedOrientation));
+  // Do not leave private card pixels in the shared framebuffer for the next
+  // activity or a sleep/screenshot path racing the repaint.
+  renderer.clearScreen();
 }
 
 void TravelActivity::loadBundle() {
-  symbolBytes.reset();
-  label.clear();
-  detailsText.clear();
-  symbolData = {};
-  symbolWidth = 0;
-  symbolHeight = 0;
-  hasDetails = false;
-  hasSymbol = false;
+  clearTransientData();
   loadState = LoadState::Failed;
 
+#ifdef SIMULATOR
   HalTravelStoreFs storeFs;
   travelcore::TravelStore store(storeFs);
   const travelcore::ByteRange key{SYNTHETIC_TEST_KEY.data(), SYNTHETIC_TEST_KEY.size()};
+  const travelcore::ReaderTimePolicy timePolicy = currentReaderTimePolicy();
 
-  auto loadFromManifest = [this](const travelcore::Manifest& source, auto&& readAsset) {
+  auto loadFromManifest = [this, timePolicy](const travelcore::Manifest& source, auto&& readAsset) {
     bool foundDisplayable = false;
     for (const travelcore::Item& item : source.items) {
-      if (!travelcore::itemEligibleForReader(item)) continue;
+      if (!travelcore::itemEligibleForReader(item, timePolicy)) continue;
 
       std::string candidateLabel;
       if (travelcore::textAllowedForReader(item.label)) candidateLabel = item.label;
@@ -175,7 +193,7 @@ void TravelActivity::loadBundle() {
           candidateDetails = std::move(candidate);
           candidateHasDetails = true;
         } else if (asset->role == travelcore::AssetRole::Symbol) {
-          if (candidateHasSymbol || !travelcore::symbolEligibleForReader(item) ||
+          if (candidateHasSymbol || !travelcore::symbolEligibleForReader(item, timePolicy) ||
               asset->declaredSize != travelcore::BUNDLE_FRAME_BYTES || !asset->hasDimensions) {
             continue;
           }
@@ -280,6 +298,12 @@ void TravelActivity::loadBundle() {
     return store.readEnvelopeAsset(envelope, index, destination, capacity) == travelcore::StoreError::Ok;
   };
   loadFromManifest(envelope.manifest, readEnvelope);
+#else
+  // Device builds have no enrolled production trust anchor or key-custody
+  // implementation yet (W10/link-v1). Refuse to load anything rather than fall
+  // back to the public synthetic test key.
+  LOG_ERR("TRVL", "no provisioned travel trust anchor; refusing bundles");
+#endif
 }
 
 void TravelActivity::loop() {

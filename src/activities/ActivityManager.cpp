@@ -93,7 +93,13 @@ void ActivityManager::renderTaskLoop() {
       // The sleep screen forces normal polarity itself (SleepActivity).
       display.setInverted(SETTINGS.screenInverted != 0);
       const uint32_t renderingVisit = screenVisit;
+#if CROSSPOINT_TRAVEL_VIEW
+      const bool renderingPrivate = currentActivity->isPrivateDisplay();
+#else
+      const bool renderingPrivate = false;
+#endif
       currentActivity->render(std::move(lock));
+      paintedPrivate.store(renderingPrivate, std::memory_order_release);
       paintedVisit.store(renderingVisit, std::memory_order_release);
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
@@ -378,7 +384,20 @@ void ActivityManager::goToTravelFromReader() {
 }
 
 bool ActivityManager::isPrivateDisplayForeground() const {
-  return currentActivity && currentActivity->isPrivateDisplay();
+  if (currentActivity && currentActivity->isPrivateDisplay()) return true;
+  for (const auto& activity : stackActivities) {
+    if (activity && activity->isPrivateDisplay()) return true;
+  }
+  // A private frame remains on the panel/framebuffer until a replacement frame
+  // is actually painted (e.g. overlay stack changes, Back pop, or sleep before
+  // the next render task completes). Fail closed across that window.
+  if (paintedPrivate.load(std::memory_order_acquire)) {
+    if (pendingAction != PendingAction::None || pendingActivity ||
+        paintedVisit.load(std::memory_order_acquire) != screenVisit) {
+      return true;
+    }
+  }
+  return false;
 }
 #endif
 

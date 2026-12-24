@@ -31,6 +31,7 @@ class TravelActivity final : public Activity {
 
   static std::string defaultBundlePath();
   static bool hasFixtureOverride();
+  void clearTransientData();
   void loadBundle();
   void renderMessage();
   void renderDetails();

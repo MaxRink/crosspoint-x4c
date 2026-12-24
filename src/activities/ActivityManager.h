@@ -88,6 +88,9 @@ class ActivityManager {
   uint32_t screenVisit = 0;
   // The screen visit whose frame the render task painted last.
   std::atomic<uint32_t> paintedVisit{0};
+  // Whether the last frame the render task painted belonged to a private
+  // display. Cleared only once a non-private frame has actually been painted.
+  std::atomic<bool> paintedPrivate{false};
 
  public:
   explicit ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput);
