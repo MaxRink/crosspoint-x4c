@@ -1,0 +1,27 @@
+{
+  "captured_utc": "2026-12-22T03:33:49Z",
+  "repository": "crosspoint-reader/crosspoint-reader",
+  "commit": "ba853763a557c9a7ab407ca3f4d18a3a00c47804",
+  "branch": "baseline/pinned",
+  "submodules": {
+    "freeink-sdk": "564922d1cf4d66f6df3829c3ffb94c171f7d143e"
+  },
+  "plan_source_pin": {
+    "freeink-sdk": "dae6a49a6fcfa1709a090c25ed4e691e8df4316d",
+    "discrepancy": "CrossPoint gitlink is 564922d; H1 prose source is dae6a49"
+  },
+  "target": "x4c",
+  "toolchain": {
+    "pio": "installed but broken interpreter at capture time; no build claim",
+    "clang": "Apple clang 21.0.0",
+    "cmake": "4.5.1",
+    "python": "3.15.2"
+  },
+  "not_run": [
+    "pio run -e x4c",
+    "simulator build",
+    "hardware boot or recovery",
+    "secure-boot/eFuse inspection",
+    "BM8563 alarm wake"
+  ]
+}
