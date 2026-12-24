@@ -70,9 +70,11 @@ std::vector<std::string> HalTravelStoreFs::listDir(const std::string& path) {
   }
   dir.rewindDirectory();
   for (HalFile entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
-    char name[256];
-    const size_t length = entry.getName(name, sizeof(name));
-    if (length > 0) entries.emplace_back(name, length);
+    if (!entry.isDirectory()) {
+      char name[256];
+      const size_t length = entry.getName(name, sizeof(name));
+      if (length > 0) entries.emplace_back(name, length);
+    }
     entry.close();
   }
   dir.close();

@@ -144,18 +144,6 @@ bool writeNewFile(StoreFs& fs, const std::string& path, const uint8_t* data, con
   return ok && closed;
 }
 
-bool writeAtomically(StoreFs& fs, const char* tmpPath, const char* path, const uint8_t* data, const size_t length) {
-  if (!writeNewFile(fs, tmpPath, data, length)) {
-    fs.remove(tmpPath);
-    return false;
-  }
-  if (!fs.replaceFile(tmpPath, path)) {
-    fs.remove(tmpPath);
-    return false;
-  }
-  return true;
-}
-
 class Utf8StreamValidator {
  public:
   bool update(const uint8_t* data, const size_t size) {
@@ -422,41 +410,53 @@ bool sameTombstones(const std::vector<Revocation>& left, const std::vector<Revoc
   return true;
 }
 
+bool parseRevokedBytes(const std::vector<uint8_t>& revokedBytes, std::vector<Revocation>& revoked) {
+  revoked.clear();
+  if (revokedBytes.size() < 12 || std::memcmp(revokedBytes.data(), REVOKED_MAGIC, 8) != 0) return false;
+  const uint32_t count = readBe32(revokedBytes.data() + 8);
+  if (count > MAX_TOMBSTONES || revokedBytes.size() != 12 + static_cast<size_t>(count) * 24) return false;
+  revoked.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    Revocation revocation;
+    const uint8_t* const entry = revokedBytes.data() + 12 + i * 24;
+    std::memcpy(revocation.id.data(), entry, 16);
+    revocation.rev = readBe64(entry + 16);
+    if (revocation.rev == 0) return false;
+    if (!revoked.empty() && !(revoked.back().id < revocation.id)) return false;
+    revoked.push_back(revocation);
+  }
+  return true;
+}
+
 StateRead readState(StoreFs& fs, StoreState& state) {
+  state = StoreState{};
   const bool floorExists = fs.exists(FLOOR_PATH);
   const bool revokedExists = fs.exists(REVOKED_PATH);
   const bool slotsExist = fs.exists(std::string(TRAVEL_DATA_ROOT) + "/a") ||
                           fs.exists(std::string(TRAVEL_DATA_ROOT) + "/b");
   if (!floorExists) {
-    if (revokedExists || slotsExist) return StateRead::Corrupt;
+    if (slotsExist) return StateRead::Corrupt;
+    if (!revokedExists) return StateRead::Fresh;
+    // A crash during initial state creation can leave the empty tombstone file
+    // before the floor file exists. With no slot written, that is still a fresh
+    // store; any non-empty or malformed state without a floor fails closed.
+    std::vector<uint8_t> revokedBytes;
+    if (!readFileBounded(fs, REVOKED_PATH, 12 + MAX_TOMBSTONES * 24, revokedBytes)) return StateRead::Corrupt;
+    std::vector<Revocation> revoked;
+    if (!parseRevokedBytes(revokedBytes, revoked) || !revoked.empty()) return StateRead::Corrupt;
     return StateRead::Fresh;
   }
 
   std::vector<uint8_t> floorBytes;
   if (!readFileBounded(fs, FLOOR_PATH, 8, floorBytes) || floorBytes.size() != 8) return StateRead::Corrupt;
   state.floor = readBe64(floorBytes.data());
-  state.revoked.clear();
 
-  if (!revokedExists) return StateRead::Ok;
+  // Protected state is a pair. A floor without its tombstone file (or a corrupt
+  // tombstone file) must hide protected content, never silently drop tombstones.
+  if (!revokedExists) return StateRead::Corrupt;
   std::vector<uint8_t> revokedBytes;
   if (!readFileBounded(fs, REVOKED_PATH, 12 + MAX_TOMBSTONES * 24, revokedBytes)) return StateRead::Corrupt;
-  if (revokedBytes.size() < 12 || std::memcmp(revokedBytes.data(), REVOKED_MAGIC, 8) != 0) {
-    return StateRead::Corrupt;
-  }
-  const uint32_t count = readBe32(revokedBytes.data() + 8);
-  if (count > MAX_TOMBSTONES || revokedBytes.size() != 12 + static_cast<size_t>(count) * 24) {
-    return StateRead::Corrupt;
-  }
-  state.revoked.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    Revocation revocation;
-    const uint8_t* const entry = revokedBytes.data() + 12 + i * 24;
-    std::memcpy(revocation.id.data(), entry, 16);
-    revocation.rev = readBe64(entry + 16);
-    if (revocation.rev == 0) return StateRead::Corrupt;
-    if (!state.revoked.empty() && !(state.revoked.back().id < revocation.id)) return StateRead::Corrupt;
-    state.revoked.push_back(revocation);
-  }
+  if (!parseRevokedBytes(revokedBytes, state.revoked)) return StateRead::Corrupt;
   return StateRead::Ok;
 }
 
@@ -475,11 +475,32 @@ bool writeState(StoreFs& fs, const StoreState& state) {
     std::memcpy(entry, state.revoked[i].id.data(), 16);
     writeBe64(entry + 16, state.revoked[i].rev);
   }
-  if (!writeAtomically(fs, REVOKED_TMP_PATH, REVOKED_PATH, revokedBytes.data(), revokedBytes.size())) return false;
-
   uint8_t floorBytes[8];
   writeBe64(floorBytes, state.floor);
-  return writeAtomically(fs, FLOOR_TMP_PATH, FLOOR_PATH, floorBytes, sizeof(floorBytes));
+
+  // Write and sync both temporary files before replacing either live file. The
+  // only remaining crash window is between the two renames: initial state
+  // creation leaves an empty revoked file without floor (readState treats that
+  // as Fresh when no slot exists), and later updates leave a valid pair.
+  if (!writeNewFile(fs, REVOKED_TMP_PATH, revokedBytes.data(), revokedBytes.size())) {
+    fs.remove(REVOKED_TMP_PATH);
+    return false;
+  }
+  if (!writeNewFile(fs, FLOOR_TMP_PATH, floorBytes, sizeof(floorBytes))) {
+    fs.remove(REVOKED_TMP_PATH);
+    fs.remove(FLOOR_TMP_PATH);
+    return false;
+  }
+  if (!fs.replaceFile(REVOKED_TMP_PATH, REVOKED_PATH)) {
+    fs.remove(REVOKED_TMP_PATH);
+    fs.remove(FLOOR_TMP_PATH);
+    return false;
+  }
+  if (!fs.replaceFile(FLOOR_TMP_PATH, FLOOR_PATH)) {
+    fs.remove(FLOOR_TMP_PATH);
+    return false;
+  }
+  return true;
 }
 
 StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange key, InspectedEnvelope& out,
@@ -539,6 +560,44 @@ StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange
     file->close();
     return StoreError::IoError;
   }
+
+  // Authenticate the whole envelope before parsing or allocating manifest
+  // containers. The manifest bytes are buffered (<=16 KiB) but parsed only
+  // after the tag matches; the asset blob is streamed for the HMAC and then
+  // re-read for streaming hash/UTF-8/frame validation against the now
+  // authenticated manifest.
+  const uint64_t blobLength = bodyLength - manifestLength;
+  const uint64_t blobOffset = sizeof(header) + manifestLength;
+  HmacSha256 hmac(key);
+  hmac.update({AUTH_PREFIX, sizeof(AUTH_PREFIX)});
+  hmac.update({header + sizeof(BUNDLE_MAGIC), 4});
+  hmac.update({manifestBytes.data(), manifestBytes.size()});
+
+  uint8_t chunk[STORE_CHUNK];
+  uint64_t remainingBlob = blobLength;
+  while (remainingBlob > 0) {
+    const size_t want = remainingBlob < sizeof(chunk) ? static_cast<size_t>(remainingBlob) : sizeof(chunk);
+    if (!readExact(*file, chunk, want)) {
+      file->close();
+      return StoreError::IoError;
+    }
+    hmac.update({chunk, want});
+    remainingBlob -= want;
+  }
+
+  BundleDigest tag{};
+  if (!readExact(*file, tag.data(), tag.size())) {
+    file->close();
+    return StoreError::IoError;
+  }
+  Sha256Digest computed{};
+  hmac.finish(computed);
+  if (!constantTimeEqual(tag.data(), computed.data(), tag.size())) {
+    bundleStatus = Status::AuthenticationFailed;
+    file->close();
+    return StoreError::BundleInvalid;
+  }
+
   const Status manifestStatus = parseManifest({manifestBytes.data(), manifestBytes.size()}, out.manifest);
   if (manifestStatus != Status::Ok) {
     bundleStatus = manifestStatus;
@@ -546,12 +605,11 @@ StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange
     return StoreError::BundleInvalid;
   }
 
-  const uint64_t blobLength = bodyLength - manifestLength;
   out.assetOffsets.clear();
   out.assetOffsets.reserve(out.manifest.assets.size());
   uint64_t assetTotal = 0;
   for (const Asset& asset : out.manifest.assets) {
-    out.assetOffsets.push_back(sizeof(header) + manifestLength + assetTotal);
+    out.assetOffsets.push_back(blobOffset + assetTotal);
     assetTotal += asset.declaredSize;
     if (assetTotal > blobLength) {
       bundleStatus = Status::AssetSizeMismatch;
@@ -570,12 +628,10 @@ StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange
     return StoreError::BundleInvalid;
   }
 
-  HmacSha256 hmac(key);
-  hmac.update({AUTH_PREFIX, sizeof(AUTH_PREFIX)});
-  hmac.update({header + sizeof(BUNDLE_MAGIC), 4});
-  hmac.update({manifestBytes.data(), manifestBytes.size()});
-
-  uint8_t chunk[STORE_CHUNK];
+  if (blobLength > 0 && !file->seek(blobOffset)) {
+    file->close();
+    return StoreError::IoError;
+  }
   for (const Asset& asset : out.manifest.assets) {
     AssetStreamValidator validator(asset);
     uint64_t remaining = asset.declaredSize;
@@ -585,7 +641,6 @@ StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange
         file->close();
         return StoreError::IoError;
       }
-      hmac.update({chunk, want});
       validator.update(chunk, want);
       remaining -= want;
     }
@@ -595,19 +650,6 @@ StoreError inspectEnvelope(StoreFs& fs, const std::string& path, const ByteRange
       file->close();
       return StoreError::BundleInvalid;
     }
-  }
-
-  BundleDigest tag{};
-  if (!readExact(*file, tag.data(), tag.size())) {
-    file->close();
-    return StoreError::IoError;
-  }
-  Sha256Digest computed{};
-  hmac.finish(computed);
-  if (!constantTimeEqual(tag.data(), computed.data(), tag.size())) {
-    bundleStatus = Status::AuthenticationFailed;
-    file->close();
-    return StoreError::BundleInvalid;
   }
   file->close();
 
@@ -704,16 +746,42 @@ bool validateSlot(StoreFs& fs, const char slot, const ByteRange key, const uint6
   return true;
 }
 
-StoreError loadActiveWithState(StoreFs& fs, const StoreState& state, const ByteRange key, ActiveBundle& out) {
-  SlotCandidate best;
+void collectValidSlots(StoreFs& fs, const ByteRange key, const uint64_t floor, std::vector<SlotCandidate>& valid) {
+  valid.clear();
   for (const char slot : {'a', 'b'}) {
     SlotCandidate candidate;
-    if (!validateSlot(fs, slot, key, state.floor, candidate)) continue;
-    if (!best.valid || candidate.generation > best.generation) best = std::move(candidate);
+    if (validateSlot(fs, slot, key, floor, candidate)) valid.push_back(std::move(candidate));
   }
-  if (!best.valid) return StoreError::NoActive;
+}
 
-  const std::vector<Revocation> effective = mergeTombstones(state.revoked, best.manifest.revoked);
+size_t bestSlotIndex(const std::vector<SlotCandidate>& valid) {
+  size_t best = 0;
+  for (size_t i = 1; i < valid.size(); ++i) {
+    if (valid[i].generation > valid[best].generation) best = i;
+  }
+  return best;
+}
+
+// Revocations are retained across both valid store slots and the persisted
+// protected state. A crash after writing commit.cbor but before advancing
+// /state leaves the new manifest's revocations only in its slot; publishing or
+// loading must merge them before deciding what is visible or publishable.
+std::vector<Revocation> effectiveTombstones(const StoreState& state, const std::vector<SlotCandidate>& valid) {
+  std::vector<Revocation> effective = state.revoked;
+  for (const SlotCandidate& candidate : valid) {
+    effective = mergeTombstones(effective, candidate.manifest.revoked);
+  }
+  return effective;
+}
+
+StoreError loadActiveWithState(StoreFs& fs, const StoreState& state, const ByteRange key, ActiveBundle& out) {
+  std::vector<SlotCandidate> valid;
+  collectValidSlots(fs, key, state.floor, valid);
+  if (valid.empty()) return StoreError::NoActive;
+  const size_t bestIndex = bestSlotIndex(valid);
+  SlotCandidate& best = valid[bestIndex];
+
+  const std::vector<Revocation> effective = effectiveTombstones(state, valid);
   if (state.floor != best.generation || !sameTombstones(state.revoked, effective)) {
     StoreState healed;
     healed.floor = state.floor > best.generation ? state.floor : best.generation;
@@ -899,17 +967,24 @@ StoreError TravelStore::publishFile(const std::string& path, const ByteRange key
   StoreState state;
   const StateRead stateRead = readState(fs_, state);
   if (stateRead == StateRead::Corrupt) return StoreError::StateInvalid;
-  const uint64_t floor = stateRead == StateRead::Fresh ? 0 : state.floor;
-  if (envelope.manifest.generation <= floor) return StoreError::GenerationNotAdvanced;
-  for (const Item& item : envelope.manifest.items) {
-    if (itemTombstoned(state.revoked, item.id)) return StoreError::RevokedItem;
+  const bool initializedFresh = stateRead == StateRead::Fresh;
+  if (initializedFresh) {
+    // Create a valid empty protected state before touching any slot path, so a
+    // power loss during the first import leaves state that can recover to
+    // NoActive/retry instead of permanently failing closed as StateInvalid.
+    state = StoreState{};
+    if (!writeState(fs_, state)) return StoreError::IoError;
   }
 
-  char activeSlot = 0;
-  if (stateRead == StateRead::Ok) {
-    ActiveBundle current;
-    if (loadActiveWithState(fs_, state, key, current) == StoreError::Ok) activeSlot = current.slot;
+  std::vector<SlotCandidate> valid;
+  collectValidSlots(fs_, key, state.floor, valid);
+  const std::vector<Revocation> effective = effectiveTombstones(state, valid);
+  if (envelope.manifest.generation <= state.floor) return StoreError::GenerationNotAdvanced;
+  for (const Item& item : envelope.manifest.items) {
+    if (itemTombstoned(effective, item.id)) return StoreError::RevokedItem;
   }
+
+  const char activeSlot = valid.empty() ? 0 : valid[bestSlotIndex(valid)].slot;
   const char slot = activeSlot != 'a' ? 'a' : 'b';
   const std::string root = slotRoot(slot);
   if (fs_.exists(root) && !fs_.removeTree(root)) return StoreError::IoError;
@@ -934,14 +1009,10 @@ StoreError TravelStore::publishFile(const std::string& path, const ByteRange key
   }
 
   StoreState next = state;
-  if (stateRead == StateRead::Fresh) {
-    next.floor = 0;
-    next.revoked.clear();
-  }
-  next.revoked = mergeTombstones(next.revoked, envelope.manifest.revoked);
+  next.revoked = mergeTombstones(effective, envelope.manifest.revoked);
   next.floor = envelope.manifest.generation;
   if (!writeState(fs_, next)) {
-    if (stateRead == StateRead::Fresh) {
+    if (initializedFresh) {
       if (fs_.exists(root)) fs_.removeTree(root);
       fs_.remove(FLOOR_PATH);
       fs_.remove(REVOKED_PATH);

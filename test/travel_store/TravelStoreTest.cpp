@@ -59,6 +59,10 @@ class MemoryStoreFs final : public travelcore::StoreFs {
   size_t writeBudget = SIZE_MAX;
   size_t replaceBudget = SIZE_MAX;
   bool failOpenWrite = false;
+  // When set, the first injected write fault freezes all further filesystem
+  // mutations, emulating a power cut where the process never runs cleanup.
+  bool freezeAfterFault = false;
+  bool frozen = false;
 
   void putFile(const std::string& path, const Bytes& bytes) {
     addParentDirs(path);
@@ -81,18 +85,21 @@ class MemoryStoreFs final : public travelcore::StoreFs {
   }
 
   bool makeDirs(const std::string& path) override {
+    if (frozen) return false;
     addParentDirs(path + "/x");
     dirs.insert(path);
     return true;
   }
 
   bool remove(const std::string& path) override {
+    if (frozen) return false;
     files.erase(path);
     dirs.erase(path);
     return true;
   }
 
   bool removeTree(const std::string& path) override {
+    if (frozen) return false;
     const std::string prefix = path + "/";
     for (auto it = files.begin(); it != files.end();) {
       if (it->first == path || it->first.rfind(prefix, 0) == 0) {
@@ -112,7 +119,11 @@ class MemoryStoreFs final : public travelcore::StoreFs {
   }
 
   bool replaceFile(const std::string& tmpPath, const std::string& path) override {
-    if (replaceBudget == 0) return false;
+    if (frozen) return false;
+    if (replaceBudget == 0) {
+      if (freezeAfterFault) frozen = true;
+      return false;
+    }
     if (replaceBudget != SIZE_MAX) --replaceBudget;
     auto it = files.find(tmpPath);
     if (it == files.end()) return false;
@@ -140,7 +151,7 @@ class MemoryStoreFs final : public travelcore::StoreFs {
   }
 
   std::unique_ptr<travelcore::StoreFile> openWrite(const std::string& path) override {
-    if (failOpenWrite) return nullptr;
+    if (frozen || failOpenWrite) return nullptr;
     addParentDirs(path);
     files[path].clear();
     return std::make_unique<MemoryStoreFile>(*this, path, true, 0);
@@ -185,13 +196,18 @@ void MemoryStoreFile::writeRaw(const uint8_t* data, size_t length) {
 
 bool MemoryStoreFile::write(const uint8_t* data, size_t length) {
   if (!writable_) return false;
+  if (fs_.frozen) return false;
   if (!fs_.faultWritePathContains.empty() && path_.find(fs_.faultWritePathContains) != std::string::npos) {
-    if (fs_.writeBudget == 0) return false;
+    if (fs_.writeBudget == 0) {
+      if (fs_.freezeAfterFault) fs_.frozen = true;
+      return false;
+    }
     if (length > fs_.writeBudget) {
       if (fs_.writeBudget > 0) {
         writeRaw(data, fs_.writeBudget);
         fs_.writeBudget = 0;
       }
+      if (fs_.freezeAfterFault) fs_.frozen = true;
       return false;
     }
     fs_.writeBudget -= length;
@@ -405,13 +421,19 @@ TEST(TravelStore, CorruptSlotAssetManifestCommitAndStateFailClosed) {
   fs.files["/travel-data/a/commit.cbor"][0] = 0xffU;
   EXPECT_NE(store.loadActive(fixture.key, active), StoreError::Ok);
 
-  // Wrong envelope tag in an otherwise intact slot.
+  // Wrong envelope tag in an otherwise intact slot. Layout:
+  // map head(1), "v"(2), int(1), key head(1) + "auth_tag"(8), bytes head(2),
+  // then 32 tag bytes starting at offset 15.
   fs = fixture.fs;
   Bytes& commit = fs.files["/travel-data/a/commit.cbor"];
-  // canon map(4), key "auth_tag" (9 bytes), bytes head (2), 32-byte tag.
-  ASSERT_GT(commit.size(), 13U);
-  commit[12] ^= 0x01U;
-  EXPECT_NE(store.loadActive(fixture.key, active), StoreError::Ok);
+  ASSERT_GT(commit.size(), 15U + 31U);
+  ASSERT_EQ(commit[13], 0x58U);
+  ASSERT_EQ(commit[14], 0x20U);
+  commit[15] ^= 0x01U;
+  {
+    travelcore::TravelStore badStore(fs);
+    EXPECT_EQ(badStore.loadActive(fixture.key, active), StoreError::NoActive);
+  }
 
   // Missing asset file.
   fs = fixture.fs;
@@ -439,6 +461,17 @@ TEST(TravelStore, CorruptSlotAssetManifestCommitAndStateFailClosed) {
   {
     travelcore::TravelStore badStore(fs);
     EXPECT_EQ(badStore.loadActive(fixture.key, active), StoreError::StateInvalid);
+  }
+
+  // A floor without its tombstone file is missing protected state too; it must
+  // fail closed instead of silently dropping revocations.
+  fs = fixture.fs;
+  fs.files.erase("/state/revoked");
+  {
+    travelcore::TravelStore badStore(fs);
+    EXPECT_EQ(badStore.loadActive(fixture.key, active), StoreError::StateInvalid);
+    fs.putFile("/g2.x4ct", fixture.g2);
+    EXPECT_EQ(badStore.publishFile("/g2.x4ct", fixture.key), StoreError::StateInvalid);
   }
 
   // Fresh store with no state/slots is simply empty.
@@ -577,4 +610,127 @@ TEST(TravelStore, StateFailureAfterCommitHealsOnLoad) {
   // Healed floor now blocks generation 1.
   fs.removeTree("/travel-data/b");
   EXPECT_EQ(store.loadActive(fixture.key, active), StoreError::NoActive);
+}
+
+TEST(TravelStore, RejectsUnauthenticatedMalformedManifestBeforeParsing) {
+  StoreFixture fixture;
+  const Bytes malformed = {0xff};
+  const Bytes wrongTag = bundle_test::makeEnvelope(malformed, Bytes{}, KEY, false);
+  fixture.stage("/wrong-tag.x4ct", wrongTag);
+  travelcore::EnvelopeFile envelope;
+  Status status = Status::Ok;
+  EXPECT_EQ(fixture.store.verifyEnvelopeFile("/wrong-tag.x4ct", fixture.key, envelope, &status),
+            StoreError::BundleInvalid);
+  EXPECT_EQ(status, Status::AuthenticationFailed);
+
+  // With a valid tag the same malformed manifest reaches the parser and fails
+  // on its schema/CBOR error instead, proving auth happens first.
+  const Bytes validTag = bundle_test::makeEnvelope(malformed, Bytes{}, KEY, true);
+  fixture.stage("/valid-tag.x4ct", validTag);
+  status = Status::Ok;
+  EXPECT_EQ(fixture.store.verifyEnvelopeFile("/valid-tag.x4ct", fixture.key, envelope, &status),
+            StoreError::BundleInvalid);
+  EXPECT_NE(status, Status::AuthenticationFailed);
+  EXPECT_NE(status, Status::Ok);
+}
+
+TEST(TravelStore, FreshImportPowerLossMidAssetLeavesRecoverableState) {
+  StoreFixture fixture;
+  fixture.stage("/g1.x4ct", fixture.g1);
+  fixture.fs.faultWritePathContains = "/travel-data/a/assets/";
+  fixture.fs.writeBudget = 100;
+  fixture.fs.freezeAfterFault = true;
+  EXPECT_EQ(fixture.publish("/g1.x4ct"), StoreError::IoError);
+  // Protected state was initialized before the slot; the partial slot remains
+  // because a real power cut never executes cleanup.
+  ASSERT_TRUE(fixture.fs.exists("/state/floor"));
+  ASSERT_TRUE(fixture.fs.exists("/state/revoked"));
+  ASSERT_TRUE(fixture.fs.exists("/travel-data/a"));
+
+  fixture.fs.freezeAfterFault = false;
+  fixture.fs.frozen = false;
+  fixture.fs.faultWritePathContains.clear();
+  fixture.fs.writeBudget = SIZE_MAX;
+  travelcore::TravelStore rebooted(fixture.fs);
+  travelcore::ActiveBundle active;
+  EXPECT_EQ(rebooted.loadActive(fixture.key, active), StoreError::NoActive);
+  ASSERT_EQ(rebooted.publishFile("/g1.x4ct", fixture.key), StoreError::Ok);
+  ASSERT_EQ(rebooted.loadActive(fixture.key, active), StoreError::Ok);
+  EXPECT_EQ(active.generation, 1U);
+}
+
+TEST(TravelStore, FreshImportPowerLossAfterCommitHealsOnLoad) {
+  StoreFixture fixture;
+  fixture.stage("/g1.x4ct", fixture.g1);
+  // Fresh init uses two replaces (revoked, floor), commit uses the third; the
+  // post-commit state update then fails and the simulated power cut freezes
+  // cleanup so the committed slot survives.
+  fixture.fs.replaceBudget = 3;
+  fixture.fs.freezeAfterFault = true;
+  EXPECT_EQ(fixture.publish("/g1.x4ct"), StoreError::IoError);
+  ASSERT_TRUE(fixture.fs.exists("/travel-data/a/commit.cbor"));
+  ASSERT_TRUE(fixture.fs.exists("/state/floor"));
+
+  fixture.fs.replaceBudget = SIZE_MAX;
+  fixture.fs.freezeAfterFault = false;
+  fixture.fs.frozen = false;
+  travelcore::TravelStore rebooted(fixture.fs);
+  travelcore::ActiveBundle active;
+  ASSERT_EQ(rebooted.loadActive(fixture.key, active), StoreError::Ok);
+  EXPECT_EQ(active.generation, 1U);
+  EXPECT_EQ(active.slot, 'a');
+}
+
+TEST(TravelStore, IncompleteInitialRevokedFileRecoversAsFresh) {
+  StoreFixture fixture;
+  const Bytes emptyRevoked = {'X', '4', 'C', 'T', 'R', 'E', 'V', '1', 0, 0, 0, 0};
+  fixture.fs.putFile("/state/revoked", emptyRevoked);
+  travelcore::ActiveBundle active;
+  EXPECT_EQ(fixture.store.loadActive(fixture.key, active), StoreError::NoActive);
+  fixture.stage("/g1.x4ct", fixture.g1);
+  EXPECT_EQ(fixture.publish("/g1.x4ct"), StoreError::Ok);
+  ASSERT_EQ(fixture.store.loadActive(fixture.key, active), StoreError::Ok);
+  EXPECT_EQ(active.generation, 1U);
+}
+
+TEST(TravelStore, CrashAfterRevokingCommitCannotResurrectItemOnNextPublish) {
+  StoreFixture fixture;
+  bundle_test::ManifestSpec one;
+  one.generation = 1;
+  const Bytes g1 = makeBundle(one);
+  fixture.stage("/g1.x4ct", g1);
+  ASSERT_EQ(fixture.publish("/g1.x4ct"), StoreError::Ok);
+
+  MemoryStoreFs fs = fixture.fs;
+  travelcore::TravelStore store(fs);
+  const Bytes revoking = bundleWithRevocation(2, bundle_test::ITEM_ID, 1);
+  fs.putFile("/g2.x4ct", revoking);
+  // Commit slot b, but fail the state update before tombstones/floor persist.
+  fs.faultWritePathContains = "/state/revoked.tmp";
+  fs.writeBudget = 5;
+  EXPECT_EQ(store.publishFile("/g2.x4ct", fixture.key), StoreError::IoError);
+  fs.faultWritePathContains.clear();
+  fs.writeBudget = SIZE_MAX;
+
+  // A higher-generation bundle reissuing the item must be rejected even before
+  // any loadActive() heals the stale state.
+  bundle_test::ManifestSpec reissue;
+  reissue.generation = 3;
+  reissue.revoked.clear();
+  const Bytes g3 = makeBundle(reissue);
+  fs.putFile("/g3.x4ct", g3);
+  EXPECT_EQ(store.publishFile("/g3.x4ct", fixture.key), StoreError::RevokedItem);
+
+  // Loading heals floor and tombstones from both valid slots.
+  travelcore::ActiveBundle active;
+  ASSERT_EQ(store.loadActive(fixture.key, active), StoreError::Ok);
+  EXPECT_EQ(active.generation, 2U);
+  EXPECT_TRUE(active.manifest.items.empty());
+
+  bundle_test::ManifestSpec later;
+  later.generation = 4;
+  later.revoked.clear();
+  const Bytes g4 = makeBundle(later);
+  fs.putFile("/g4.x4ct", g4);
+  EXPECT_EQ(store.publishFile("/g4.x4ct", fixture.key), StoreError::RevokedItem);
 }
