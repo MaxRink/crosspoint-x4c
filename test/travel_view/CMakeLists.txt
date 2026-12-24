@@ -1,8 +1,10 @@
 add_executable(TravelViewTest
   DisplayPolicyTest.cpp
+  PrivacyPolicyTest.cpp
   ${REPO_ROOT}/lib/TravelCore/DisplayPolicy.cpp
   ${REPO_ROOT}/lib/TravelCore/BundleV1.cpp
   ${REPO_ROOT}/lib/TravelCore/Sha256.cpp
+  ${REPO_ROOT}/lib/TravelCore/SleepDisplayPolicy.cpp
 )
 
 target_include_directories(TravelViewTest PRIVATE

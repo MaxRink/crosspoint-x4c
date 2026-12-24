@@ -12,7 +12,11 @@
 #include <string>
 
 #include "Bitmap.h"  // Required for BmpHeader struct definition
+#include "FeatureFlags.h"
 #include "activities/Activity.h"
+#if CROSSPOINT_TRAVEL_VIEW
+#include "SleepDisplayPolicy.h"
+#endif
 
 void ScreenshotUtil::buildFilename(const ScreenshotInfo& info, char* buf, size_t bufSize) {
   const unsigned long ts = millis();
@@ -69,6 +73,12 @@ void ScreenshotUtil::buildFilename(const ScreenshotInfo& info, char* buf, size_t
 }
 
 void ScreenshotUtil::takeScreenshot(GfxRenderer& renderer) {
+#if CROSSPOINT_TRAVEL_VIEW
+  if (!travelcore::sleepPrivacyFor(activityManager.isPrivateDisplayForeground()).allowScreenshots) {
+    LOG_INF("SCR", "Screenshot denied: private view foreground");
+    return;
+  }
+#endif
   const uint8_t* fb = renderer.getFrameBuffer();
   if (!fb) {
     LOG_ERR("SCR", "Framebuffer not available");

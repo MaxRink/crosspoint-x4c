@@ -36,6 +36,12 @@ class Activity {
 
   virtual void render(RenderLock&&) {}
 
+#if CROSSPOINT_TRAVEL_VIEW
+  // True for a private travel view whose framebuffer must not be cached,
+  // screenshotted or retained by sleep/transparent overlays.
+  virtual bool isPrivateDisplay() const { return false; }
+#endif
+
   // If immediate is true, the update will be triggered immediately.
   // Otherwise, it will be deferred until the end of the current loop iteration.
   virtual void requestUpdate(bool immediate = false);

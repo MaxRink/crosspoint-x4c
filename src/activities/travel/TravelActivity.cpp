@@ -14,8 +14,10 @@
 #include <string_view>
 
 #include "DisplayPolicy.h"
+#include "HalTravelStoreFs.h"
 #include "MappedInputManager.h"
 #include "TravelActivity.h"
+#include "TravelStore.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -33,16 +35,20 @@ constexpr std::array<uint8_t, 32> SYNTHETIC_TEST_KEY = {
     0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 };
 
-const travelcore::Asset* findAsset(const travelcore::Manifest& manifest, const travelcore::BundleId& id) {
-  for (const travelcore::Asset& asset : manifest.assets) {
-    if (asset.id == id) return &asset;
-  }
-  return nullptr;
-}
-
 bool textAllowed(const travelcore::ByteRange data) {
   if (data.size == 0) return true;
   return travelcore::textAllowedForReader(std::string_view(reinterpret_cast<const char*>(data.data), data.size));
+}
+
+const travelcore::Asset* findAsset(const travelcore::Manifest& manifest, const travelcore::BundleId& id,
+                                   size_t* indexOut = nullptr) {
+  for (size_t i = 0; i < manifest.assets.size(); ++i) {
+    if (manifest.assets[i].id == id) {
+      if (indexOut != nullptr) *indexOut = i;
+      return &manifest.assets[i];
+    }
+  }
+  return nullptr;
 }
 
 void drawWrappedDetails(const GfxRenderer& renderer, const std::string& text, const int x, const int y,
@@ -83,17 +89,38 @@ std::string TravelActivity::defaultBundlePath() {
   return DEFAULT_BUNDLE_PATH;
 }
 
+bool TravelActivity::hasFixtureOverride() {
+#ifdef SIMULATOR
+  const char* overridePath = std::getenv("CROSSPOINT_SIM_TRAVEL_BUNDLE");
+  return overridePath != nullptr && overridePath[0] != '\0';
+#else
+  return false;
+#endif
+}
+
 void TravelActivity::onEnter() {
   Activity::onEnter();
+  savedOrientation = static_cast<uint8_t>(renderer.getOrientation());
+  renderer.setOrientation(GfxRenderer::Orientation::Portrait);
   loadBundle();
   view = (hasDetails || !label.empty()) ? View::Details : View::Symbol;
   requestUpdate();
 }
 
+void TravelActivity::prepareForSleep() {
+  // Drop transient card content before plugin/network sleep work. Sleep
+  // proceeds to SleepActivity, which renders a neutral frame.
+  symbolBytes.reset();
+  symbolData = {};
+  label.clear();
+  detailsText.clear();
+  hasDetails = false;
+  hasSymbol = false;
+}
+
 void TravelActivity::onExit() {
   Activity::onExit();
-  bundleBytes.reset();
-  manifest = travelcore::Manifest{};
+  symbolBytes.reset();
   label.clear();
   detailsText.clear();
   symbolData = {};
@@ -101,11 +128,11 @@ void TravelActivity::onExit() {
   symbolHeight = 0;
   hasDetails = false;
   hasSymbol = false;
+  renderer.setOrientation(static_cast<GfxRenderer::Orientation>(savedOrientation));
 }
 
 void TravelActivity::loadBundle() {
-  bundleBytes.reset();
-  manifest = travelcore::Manifest{};
+  symbolBytes.reset();
   label.clear();
   detailsText.clear();
   symbolData = {};
@@ -115,115 +142,153 @@ void TravelActivity::loadBundle() {
   hasSymbol = false;
   loadState = LoadState::Failed;
 
-  HalFile file;
-  if (!Storage.openFileForRead("TRVL", bundlePath.c_str(), file)) {
+  HalTravelStoreFs storeFs;
+  travelcore::TravelStore store(storeFs);
+  const travelcore::ByteRange key{SYNTHETIC_TEST_KEY.data(), SYNTHETIC_TEST_KEY.size()};
+
+  auto loadFromManifest = [this](const travelcore::Manifest& source, auto&& readAsset) {
+    bool foundDisplayable = false;
+    for (const travelcore::Item& item : source.items) {
+      if (!travelcore::itemEligibleForReader(item)) continue;
+
+      std::string candidateLabel;
+      if (travelcore::textAllowedForReader(item.label)) candidateLabel = item.label;
+      std::string candidateDetails;
+      bool candidateHasDetails = false;
+      std::unique_ptr<uint8_t[]> candidateSymbolBytes;
+      uint32_t candidateSymbolWidth = 0;
+      uint32_t candidateSymbolHeight = 0;
+      bool candidateHasSymbol = false;
+
+      for (const travelcore::BundleId& viewId : item.views) {
+        size_t assetIndex = 0;
+        const travelcore::Asset* asset = findAsset(source, viewId, &assetIndex);
+        if (asset == nullptr || !(asset->owner == item.id)) continue;
+
+        if (asset->role == travelcore::AssetRole::Details) {
+          if (candidateHasDetails || asset->declaredSize == 0 || asset->declaredSize > MAX_DISPLAY_TEXT_BYTES) {
+            continue;
+          }
+          std::string candidate(asset->declaredSize, '\0');
+          if (!readAsset(assetIndex, reinterpret_cast<uint8_t*>(candidate.data()), candidate.size())) continue;
+          if (!textAllowed({reinterpret_cast<const uint8_t*>(candidate.data()), candidate.size()})) continue;
+          candidateDetails = std::move(candidate);
+          candidateHasDetails = true;
+        } else if (asset->role == travelcore::AssetRole::Symbol) {
+          if (candidateHasSymbol || !travelcore::symbolEligibleForReader(item) ||
+              asset->declaredSize != travelcore::BUNDLE_FRAME_BYTES || !asset->hasDimensions) {
+            continue;
+          }
+          if (travelcore::integerScaleForFrame(asset->width, asset->height, renderer.getScreenWidth(),
+                                               renderer.getScreenHeight()) == 0) {
+            LOG_ERR("TRVL", "symbol frame does not fit");
+            continue;
+          }
+          auto bytes = makeUniqueNoThrow<uint8_t[]>(travelcore::BUNDLE_FRAME_BYTES);
+          if (!bytes) {
+            LOG_ERR("TRVL", "OOM: symbol buffer");
+            continue;
+          }
+          if (!readAsset(assetIndex, bytes.get(), travelcore::BUNDLE_FRAME_BYTES)) continue;
+          candidateSymbolBytes = std::move(bytes);
+          candidateSymbolWidth = asset->width;
+          candidateSymbolHeight = asset->height;
+          candidateHasSymbol = true;
+        }
+      }
+
+      if (candidateLabel.empty() && !candidateHasDetails && !candidateHasSymbol) continue;
+      label = std::move(candidateLabel);
+      detailsText = std::move(candidateDetails);
+      hasDetails = candidateHasDetails;
+      symbolBytes = std::move(candidateSymbolBytes);
+      symbolWidth = candidateSymbolWidth;
+      symbolHeight = candidateSymbolHeight;
+      hasSymbol = candidateHasSymbol;
+      if (hasSymbol) {
+        symbolData = {symbolBytes.get(), travelcore::BUNDLE_FRAME_BYTES};
+      } else {
+        symbolBytes.reset();
+        symbolData = {};
+      }
+      foundDisplayable = true;
+      break;
+    }
+
+    if (!foundDisplayable) {
+      symbolBytes.reset();
+      symbolData = {};
+      loadState = LoadState::NoDisplayableItem;
+      return;
+    }
+    loadState = LoadState::Ready;
+  };
+
+  if (!fixtureOverride) {
+    travelcore::ImportInfo importInfo;
+    const travelcore::StoreError importError = store.importStaging(key, &importInfo);
+    if (importInfo.imported > 0) {
+      LOG_INF("TRVL", "Imported %d staged bundle(s)", importInfo.imported);
+    }
+    if (importInfo.rejected > 0 || importInfo.stale > 0) {
+      LOG_ERR("TRVL", "staging import skipped: %s (%s)", travelcore::storeErrorName(importInfo.lastError),
+              travelcore::statusName(importInfo.lastBundleStatus));
+    }
+    if (importError != travelcore::StoreError::Ok) {
+      LOG_ERR("TRVL", "staging import failed: %s", travelcore::storeErrorName(importError));
+      return;
+    }
+
+    travelcore::ActiveBundle active;
+    const travelcore::StoreError activeError = store.loadActive(key, active);
+    if (activeError == travelcore::StoreError::Ok) {
+      auto readActive = [&store, &active](size_t index, uint8_t* destination, size_t capacity) {
+        return store.readActiveAsset(active, active.manifest.assets[index], destination, capacity) ==
+               travelcore::StoreError::Ok;
+      };
+      LOG_INF("TRVL", "Using active slot %c generation %llu", active.slot,
+              static_cast<unsigned long long>(active.generation));
+      loadFromManifest(active.manifest, readActive);
+      return;
+    }
+    if (activeError == travelcore::StoreError::StateInvalid) {
+      LOG_ERR("TRVL", "travel store state invalid; hiding travel cards");
+      return;
+    }
+    if (activeError != travelcore::StoreError::NoActive) {
+      LOG_ERR("TRVL", "travel store load failed: %s", travelcore::storeErrorName(activeError));
+      return;
+    }
+  }
+
+  if (!Storage.exists(bundlePath.c_str())) {
     LOG_ERR("TRVL", "cannot open bundle");
     return;
   }
-
-  const size_t size = file.size();
-  const size_t maxEnvelope = sizeof(travelcore::BUNDLE_MAGIC) + 4 + travelcore::BUNDLE_TRANSFER_LIMIT + 32;
-  if (size < sizeof(travelcore::BUNDLE_MAGIC) + 4 + 1 + 32 || size > maxEnvelope) {
-    LOG_ERR("TRVL", "bundle size out of range");
-    file.close();
-    return;
-  }
-
-  bundleBytes = makeUniqueNoThrow<uint8_t[]>(size);
-  if (!bundleBytes) {
-    LOG_ERR("TRVL", "OOM: bundle buffer (%u bytes)", static_cast<unsigned>(size));
-    file.close();
-    return;
-  }
-
-  size_t total = 0;
-  while (total < size) {
-    const int bytesRead = file.read(bundleBytes.get() + total, size - total);
-    if (bytesRead <= 0) {
-      LOG_ERR("TRVL", "short bundle read");
-      file.close();
-      bundleBytes.reset();
-      return;
+  travelcore::EnvelopeFile envelope;
+  travelcore::Status bundleStatus = travelcore::Status::Ok;
+  const travelcore::StoreError envelopeError = store.verifyEnvelopeFile(bundlePath, key, envelope, &bundleStatus);
+  if (envelopeError != travelcore::StoreError::Ok) {
+    if (envelopeError == travelcore::StoreError::BundleInvalid) {
+      LOG_ERR("TRVL", "bundle rejected: %s", travelcore::statusName(bundleStatus));
+    } else {
+      LOG_ERR("TRVL", "bundle read failed: %s", travelcore::storeErrorName(envelopeError));
     }
-    total += static_cast<size_t>(bytesRead);
-  }
-  file.close();
-
-  const travelcore::Status status = travelcore::parseBundle(
-      {bundleBytes.get(), size}, {SYNTHETIC_TEST_KEY.data(), SYNTHETIC_TEST_KEY.size()}, manifest);
-  if (status != travelcore::Status::Ok) {
-    LOG_ERR("TRVL", "bundle rejected: %s", travelcore::statusName(status));
-    manifest = travelcore::Manifest{};
-    bundleBytes.reset();
     return;
   }
-
-  bool foundDisplayable = false;
-  for (const travelcore::Item& item : manifest.items) {
-    if (!travelcore::itemEligibleForReader(item)) continue;
-
-    std::string candidateLabel;
-    if (travelcore::textAllowedForReader(item.label)) candidateLabel = item.label;
-    std::string candidateDetails;
-    bool candidateHasDetails = false;
-    travelcore::ByteRange candidateSymbol{};
-    uint32_t candidateSymbolWidth = 0;
-    uint32_t candidateSymbolHeight = 0;
-    bool candidateHasSymbol = false;
-
-    for (const travelcore::BundleId& viewId : item.views) {
-      const travelcore::Asset* asset = findAsset(manifest, viewId);
-      if (asset == nullptr || !(asset->owner == item.id)) continue;
-
-      if (asset->role == travelcore::AssetRole::Details) {
-        if (candidateHasDetails || asset->data.size == 0 || asset->data.size > MAX_DISPLAY_TEXT_BYTES ||
-            !textAllowed(asset->data)) {
-          continue;
-        }
-        candidateDetails.assign(reinterpret_cast<const char*>(asset->data.data), asset->data.size);
-        candidateHasDetails = true;
-      } else if (asset->role == travelcore::AssetRole::Symbol) {
-        if (candidateHasSymbol || !travelcore::symbolEligibleForReader(item) ||
-            asset->data.size != travelcore::BUNDLE_FRAME_BYTES || !asset->hasDimensions) {
-          continue;
-        }
-        if (travelcore::integerScaleForFrame(asset->width, asset->height, renderer.getScreenWidth(),
-                                             renderer.getScreenHeight()) == 0) {
-          LOG_ERR("TRVL", "symbol frame does not fit");
-          continue;
-        }
-        candidateSymbol = asset->data;
-        candidateSymbolWidth = asset->width;
-        candidateSymbolHeight = asset->height;
-        candidateHasSymbol = true;
-      }
-    }
-
-    if (candidateLabel.empty() && !candidateHasDetails && !candidateHasSymbol) continue;
-    label = std::move(candidateLabel);
-    detailsText = std::move(candidateDetails);
-    hasDetails = candidateHasDetails;
-    symbolData = candidateSymbol;
-    symbolWidth = candidateSymbolWidth;
-    symbolHeight = candidateSymbolHeight;
-    hasSymbol = candidateHasSymbol;
-    foundDisplayable = true;
-    break;
-  }
-
-  manifest = travelcore::Manifest{};
-  if (!foundDisplayable) {
-    bundleBytes.reset();
-    loadState = LoadState::NoDisplayableItem;
-    return;
-  }
-  if (!hasSymbol) bundleBytes.reset();
-  loadState = LoadState::Ready;
+  auto readEnvelope = [&store, &envelope](size_t index, uint8_t* destination, size_t capacity) {
+    return store.readEnvelopeAsset(envelope, index, destination, capacity) == travelcore::StoreError::Ok;
+  };
+  loadFromManifest(envelope.manifest, readEnvelope);
 }
 
 void TravelActivity::loop() {
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    onGoHome(HomeMenuItem::TRAVEL);
+    if (activityManager.isReaderActivity()) {
+      finish();
+    } else {
+      onGoHome(HomeMenuItem::TRAVEL);
+    }
     return;
   }
   if (loadState != LoadState::Ready || !hasSymbol || (label.empty() && !hasDetails)) return;

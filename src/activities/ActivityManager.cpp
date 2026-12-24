@@ -367,6 +367,19 @@ void ActivityManager::goToTravel() {
   }
   replaceActivity(std::move(activity));
 }
+
+void ActivityManager::goToTravelFromReader() {
+  auto activity = makeUniqueNoThrow<TravelActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: Travel activity");
+    return;
+  }
+  pushActivity(std::move(activity));
+}
+
+bool ActivityManager::isPrivateDisplayForeground() const {
+  return currentActivity && currentActivity->isPrivateDisplay();
+}
 #endif
 
 void ActivityManager::goToReader(std::string path, const bool allowFastInitialRefresh) {
@@ -391,8 +404,8 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
   }
 }
 
-void ActivityManager::goToSleep(bool fromTimeout) {
-  replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput, fromTimeout));
+void ActivityManager::goToSleep(bool fromTimeout, bool privateForeground) {
+  replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput, fromTimeout, privateForeground));
   if (pendingAction == PendingAction::Replace) pendingAction = PendingAction::ReplaceForSleep;
   loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
 }

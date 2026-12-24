@@ -49,6 +49,14 @@ bool XtcReaderActivity::handleFormatInput() {
     return false;
   }
 
+#if CROSSPOINT_TRAVEL_VIEW
+  constexpr unsigned long TRAVEL_CONFIRM_HOLD_MS = 650;
+  if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, TRAVEL_CONFIRM_HOLD_MS)) {
+    activityManager.goToTravelFromReader();
+    return true;
+  }
+#endif
+
   // Enter chapter selection activity on Confirm release or touch menu gesture
   const bool touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || touchMenu) {

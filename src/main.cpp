@@ -44,6 +44,7 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "FeatureFlags.h"
 #include "KOReaderCredentialStore.h"
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
@@ -66,6 +67,9 @@
 #include "util/SlideSwitch.h"
 #include "util/TaskWatchdog.h"
 #include "util/Timezones.h"
+#if CROSSPOINT_TRAVEL_VIEW
+#include "SleepDisplayPolicy.h"
+#endif
 
 #if CROSSPOINT_VECTOR_FONTS
 // Rendering (incl. FreeType TTF rasterization) runs on the Arduino loop task.
@@ -593,6 +597,16 @@ static bool holdSleepWhileUsbPowered() {
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+#if CROSSPOINT_TRAVEL_VIEW
+  const bool privateForeground = activityManager.isPrivateDisplayForeground();
+  const travelcore::SleepPrivacyDecision privacy = travelcore::sleepPrivacyFor(privateForeground);
+  if (privateForeground && Storage.exists(SLEEP_FRAME_FILE)) {
+    // A private view must never leave a resume frame that could be restored on wake.
+    Storage.remove(SLEEP_FRAME_FILE);
+  }
+#else
+  const bool privateForeground = false;
+#endif
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
   // awake for a long time. SETTINGS.frontlightOn keeps the preference for wake.
@@ -619,9 +633,14 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   APP_STATE.saveToFile();
 
-  activityManager.goToSleep(fromTimeout);
+  activityManager.goToSleep(fromTimeout, privateForeground);
 
-  if (isQuickResumeSleep) {
+#if CROSSPOINT_TRAVEL_VIEW
+  const bool allowQuickResume = privacy.allowQuickResume;
+#else
+  const bool allowQuickResume = true;
+#endif
+  if (isQuickResumeSleep && allowQuickResume) {
     saveSleepFrameBuffer();
   } else if (Storage.exists(SLEEP_FRAME_FILE)) {
     // A stale Quick Resume frame must not replace the selected sleep screen during wake.
@@ -1078,11 +1097,19 @@ void loop() {
       String cmd = line.substring(4);
       cmd.trim();
       if (cmd == "SCREENSHOT") {
-        const uint32_t bufferSize = display.getBufferSize();
-        logSerial.printf("SCREENSHOT_START:%d\n", bufferSize);
-        uint8_t* buf = display.getFrameBuffer();
-        logSerial.write(buf, bufferSize);
-        logSerial.printf("SCREENSHOT_END\n");
+#if CROSSPOINT_TRAVEL_VIEW
+        if (!travelcore::sleepPrivacyFor(activityManager.isPrivateDisplayForeground()).allowScreenshots) {
+          LOG_INF("SCR", "Serial screenshot denied: private view foreground");
+          logSerial.print("SCREENSHOT_DENIED\n");
+        } else
+#endif
+        {
+          const uint32_t bufferSize = display.getBufferSize();
+          logSerial.printf("SCREENSHOT_START:%d\n", bufferSize);
+          uint8_t* buf = display.getFrameBuffer();
+          logSerial.write(buf, bufferSize);
+          logSerial.printf("SCREENSHOT_END\n");
+        }
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
       } else if (cmd.startsWith("KEY ")) {
         // CMD:KEY CONFIRM|BACK|HOME|NEXT|PREV: one click, as from a page turner.

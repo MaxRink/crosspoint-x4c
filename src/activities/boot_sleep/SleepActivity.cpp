@@ -26,11 +26,15 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "FeatureFlags.h"
 #include "activities/reader/ReaderUtils.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#if CROSSPOINT_TRAVEL_VIEW
+#include "SleepDisplayPolicy.h"
+#endif
 
 namespace {
 // Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
@@ -734,6 +738,18 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
 
 void SleepActivity::onEnter() {
   Activity::onEnter();
+
+#if CROSSPOINT_TRAVEL_VIEW
+  if (privateForeground && travelcore::sleepPrivacyFor(privateForeground).forceNeutralFrame) {
+    // Never retain a private framebuffer in Quick Resume or transparent sleep
+    // modes: clear to the neutral sleep screen instead.
+    LOG_INF("SLP", "Private view foreground: neutral sleep screen, quick resume disabled");
+    display.setInverted(false);
+    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+    renderDefaultSleepScreen();
+    return;
+  }
+#endif
 
   const bool renderQuickResume =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
