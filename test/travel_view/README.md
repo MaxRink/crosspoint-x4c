@@ -137,5 +137,26 @@ ctest --test-dir .artifacts/host-build --output-on-failure
 The feature defaults to off; only the Travel profiles add
 `-DCROSSPOINT_TRAVEL_VIEW=1`.
 
+## Firmware build
+
+The device environments are built with PlatformIO from this checkout:
+
+```sh
+pio run -e x4c-gh_release -e x4c-travel
+```
+
+`x4c-travel` extends the release environment with the same feature switch and
+does not change the default board, partition offsets or flag-free release
+behavior. The stock `x4c-gh_release` ELF must contain no `TravelCore` or
+`TravelActivity` symbols; the Travel ELF contains them. The Travel device build
+fails closed when no provisioned trust anchor exists and never falls back to
+the public simulator test key. `HalTravelStoreFs` uses `HalFile::sync()` for
+the durable flush required by `TravelStore`; the firmware HAL exposes that
+method (the simulator HAL already had it).
+
+Firmware binaries are build artifacts under `.pio/build/` and are not committed.
+Do not flash either image on a unit without a verified recovery route and a
+full-flash backup; the simulator and host results are not hardware evidence.
+
 Simulator screenshots and run logs are **layout/simulator evidence only** — not
 optical, panel, timing, power, battery, radio/BLE or hardware evidence.
